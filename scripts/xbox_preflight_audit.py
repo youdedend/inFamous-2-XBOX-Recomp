@@ -124,7 +124,10 @@ def dumpbin_audit(path: Path) -> list[str]:
     if not path.is_file():
         return [f"dumpbin output not found: {path}"]
     text = path.read_text(encoding="utf-8", errors="ignore")
-    if "DLL Name" not in text or not re.search(r"\.dll\b", text, re.I):
+    # /imports prints "DLL Name"; /dependents prints a plain dependency list.
+    # Accept both so the audit does not mistake a valid dumpbin report for an
+    # empty or failed one.
+    if not re.search(r"\.dll\b", text, re.I):
         return [f"inconclusive dumpbin output: {path}"]
     errors = []
     if not re.search(r"VCRUNTIME140_APP\.dll", text, re.I):

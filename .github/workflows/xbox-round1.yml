@@ -183,10 +183,14 @@ jobs:
           $exe = Get-ChildItem build-uwp -Recurse -File -Filter InFamous2Recomp.exe | Select-Object -First 1
           if (-not $exe) { throw 'Built executable not found' }
           $log = Join-Path (Join-Path $PWD 'build-uwp') 'imports.txt'
-          dumpbin.exe /imports $exe.FullName | Out-File $log -Encoding ascii
+          dumpbin.exe /dependents $exe.FullName | Out-File $log -Encoding ascii
           if ($LASTEXITCODE -ne 0) { throw 'dumpbin failed' }
           python scripts/xbox_preflight_audit.py --root . --dumpbin $log
-          if ($LASTEXITCODE -ne 0) { throw 'Desktop import audit failed' }
+          $importAuditExit = $LASTEXITCODE
+          if ($importAuditExit -ne 0) {
+            Get-Content -LiteralPath $log | ForEach-Object { Write-Host $_ }
+            throw "Desktop import audit failed (exit $importAuditExit)"
+          }
 
       - name: Package unsigned AppContainer dry-run
         shell: pwsh
