@@ -161,6 +161,8 @@ jobs:
             -DIF2_UWP_DRYRUN=ON `
             -DCMAKE_SYSTEM_NAME=WindowsStore `
             -DCMAKE_SYSTEM_VERSION=$env:SDK_VERSION `
+            "-DIF2_WINDOWS_SDK_ROOT=$sdkRoot" `
+            "-DIF2_WINDOWS_SDK_VERSION=$env:SDK_VERSION" `
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
             "-DIF2_VC_STORE_LIBDIR=$env:IF2_VC_STORE_LIBDIR" `
             "-DCPPWINRT_ROOT=$env:CPPWINRT_ROOT" `

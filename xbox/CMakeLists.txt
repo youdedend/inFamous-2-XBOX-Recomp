@@ -46,17 +46,26 @@ if(NOT _if2_cppwinrt OR NOT EXISTS "${_if2_cppwinrt}")
         "package) or install a Windows SDK containing cppwinrt.exe.")
 endif()
 
-# Resolve the union Windows.winmd from the installed SDK.  Do not trust an
-# unexpanded CMAKE_SYSTEM_VERSION token; select an actual metadata directory.
-set(_if2_sdk_root "$ENV{WindowsSdkDir}")
-if(NOT _if2_sdk_root OR NOT EXISTS "${_if2_sdk_root}/UnionMetadata")
-    set(_if2_sdk_root "C:/Program Files (x86)/Windows Kits/10")
+# Resolve the union Windows.winmd from the installed SDK. CI passes the
+# already-validated root/version explicitly; standalone builds can use the
+# environment or CMAKE_SYSTEM_VERSION instead.
+set(IF2_WINDOWS_SDK_ROOT "" CACHE PATH "Windows SDK root containing UnionMetadata")
+set(IF2_WINDOWS_SDK_VERSION "" CACHE STRING "Windows SDK version containing UnionMetadata")
+if(IF2_WINDOWS_SDK_ROOT)
+    set(_if2_sdk_root "${IF2_WINDOWS_SDK_ROOT}")
+else()
+    set(_if2_sdk_root "$ENV{WindowsSdkDir}")
+    if(NOT _if2_sdk_root OR NOT EXISTS "${_if2_sdk_root}/UnionMetadata")
+        set(_if2_sdk_root "C:/Program Files (x86)/Windows Kits/10")
+    endif()
 endif()
-set(_if2_sdk_version "")
-if(CMAKE_SYSTEM_VERSION MATCHES "^10[.]" AND
+file(TO_CMAKE_PATH "${_if2_sdk_root}" _if2_sdk_root)
+set(_if2_sdk_version "${IF2_WINDOWS_SDK_VERSION}")
+if(NOT _if2_sdk_version AND CMAKE_SYSTEM_VERSION MATCHES "^10[.]" AND
    EXISTS "${_if2_sdk_root}/UnionMetadata/${CMAKE_SYSTEM_VERSION}/Windows.winmd")
     set(_if2_sdk_version "${CMAKE_SYSTEM_VERSION}")
-else()
+endif()
+if(NOT _if2_sdk_version)
     file(GLOB _if2_sdk_versions LIST_DIRECTORIES true RELATIVE "${_if2_sdk_root}/UnionMetadata" "10.*")
     list(SORT _if2_sdk_versions COMPARE NATURAL ORDER DESCENDING)
     foreach(_if2_version IN LISTS _if2_sdk_versions)
@@ -66,8 +75,12 @@ else()
         endif()
     endforeach()
 endif()
-if(NOT _if2_sdk_version)
-    message(FATAL_ERROR "No Windows SDK UnionMetadata/<version>/Windows.winmd found")
+if(NOT _if2_sdk_version OR
+   NOT EXISTS "${_if2_sdk_root}/UnionMetadata/${_if2_sdk_version}/Windows.winmd")
+    message(FATAL_ERROR
+        "No Windows SDK UnionMetadata/<version>/Windows.winmd found; "
+        "root=${_if2_sdk_root}, version=${_if2_sdk_version}, "
+        "CMAKE_SYSTEM_VERSION=${CMAKE_SYSTEM_VERSION}")
 endif()
 set(_if2_winmd "${_if2_sdk_root}/UnionMetadata/${_if2_sdk_version}/Windows.winmd")
 set(_if2_cppwinrt_out "${CMAKE_CURRENT_BINARY_DIR}/cppwinrt_headers")
