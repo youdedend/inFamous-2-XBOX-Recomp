@@ -1,0 +1,8 @@
+# Asset provenance hashes cover exact bytes; do not let Git for Windows
+# autocrlf change text files after checkout. Binary artwork/fonts stay binary.
+*.png binary
+*.jpg binary
+*.ttf binary
+xbox/Assets/generate_assets.py text eol=lf
+xbox/Assets/licenses/*.txt text eol=lf
+xbox/Assets/ASSET_PROVENANCE.md text eol=lf
