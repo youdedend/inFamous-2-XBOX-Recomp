@@ -114,7 +114,7 @@ target_include_directories(InFamous2Recomp PRIVATE
     "${_if2_sdk_root}/Include/${_if2_sdk_version}/cppwinrt"
     "${_if2_sdk_root}/Include/${_if2_sdk_version}/winrt")
 target_compile_definitions(InFamous2Recomp PRIVATE
-    UNICODE _UNICODE IF2_UWP_DRYRUN=1 _CRT_SECURE_NO_WARNINGS)
+    UNICODE _UNICODE IF2_UWP_DRYRUN=1 _CRT_SECURE_NO_WARNINGS _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
 target_compile_options(InFamous2Recomp PRIVATE /W4 /EHsc /permissive-)
 target_link_directories(InFamous2Recomp BEFORE PRIVATE "${IF2_VC_STORE_LIBDIR}")
 target_link_libraries(InFamous2Recomp PRIVATE

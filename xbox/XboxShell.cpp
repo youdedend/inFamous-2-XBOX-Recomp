@@ -5,6 +5,12 @@
 // will replace dryrun_guest.cpp with the real runtime; until then Launch runs
 // only the explicitly named stub and reports that no guest was executed.
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.ApplicationModel.Core.h>
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.Gaming.Input.h>
@@ -52,7 +58,7 @@ using winrt::Windows::ApplicationModel::Core::IFrameworkViewSource;
 using winrt::Windows::ApplicationModel::SuspendingEventArgs;
 using winrt::Windows::Foundation::IInspectable;
 using winrt::Windows::UI::Core::CoreWindow;
-using winrt::Windows::UI::ViewManagement::SystemNavigationManager;
+using winrt::Windows::UI::Core::SystemNavigationManager;
 
 std::wstring Widen(std::string const& text) {
     if (text.empty()) return {};
@@ -329,7 +335,7 @@ struct XboxShell : winrt::implements<XboxShell, IFrameworkViewSource, IFramework
             });
         } catch (...) { LogLine("XboxShell: window event registration failed"); }
         try {
-            window.TrySetDisableLayoutScaling(true);
+            winrt::Windows::UI::ViewManagement::ApplicationViewScaling::TrySetDisableLayoutScaling(true);
             window.Activate();
         } catch (...) { LogLine("XboxShell: Activate failed"); }
         m_input.Reset(ReadInput());
