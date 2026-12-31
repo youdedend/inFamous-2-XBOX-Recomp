@@ -1,0 +1,24 @@
+# Never commit copyrighted game files, lifted outputs, or signing keys
+game/
+generated/
+build/
+build-uwp/
+*.elf
+*.ELF
+*.prx
+*.PRX
+*.sprx
+*.SPRX
+*.BIN
+*.iso
+*.ISO
+*.rap
+*.rif
+*.rifkey
+*.msix
+*.appx
+*.pfx
+*.key
+__pycache__/
+*.pyc
+.DS_Store
