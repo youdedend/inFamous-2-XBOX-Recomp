@@ -192,6 +192,10 @@ struct RootProbe {
 
 struct EbootCandidate {
     std::string  path;
+    /* Storage root probed for this candidate.  The disc root is derived from
+     * path; keeping both explicit prevents a later candidate from being paired
+     * with an earlier drive's durable storage. */
+    std::string  storageRoot;
     uint64_t     size = 0;
     uint8_t      magic[20] = {};
     EbootVerdict verdict = EbootVerdict::Unknown;
@@ -210,6 +214,8 @@ struct ScanResult {
     std::string readyPath;
     std::string encryptedPath;
     std::string titleId;
+    std::string storageRoot; /* durable root paired with the selected candidate */
+    std::string discRoot;    /* folder containing the selected disc layout */
     std::string isoPath;    /* the image behind readyPath (or encryptedPath); empty for a folder EBOOT */
     std::string isoNote;
     std::string sfoPath;
@@ -233,6 +239,25 @@ inline std::string ParentFolderPath(std::string path) {
     if (at == 2 && path.size() >= 3 && path[1] == ':') return path.substr(0, 3);
     return path.substr(0, at);
 }
+/* For folder candidates, remove only the known game layout suffix.  A custom
+ * folder may itself be PS3_GAME, USRDIR, or a folder containing EBOOT.elf. */
+inline std::string DiscRootForCandidate(std::string const& path) {
+    std::string folder = ParentFolderPath(path);
+    auto leaf = [](std::string const& value) {
+        const size_t at = value.find_last_of("\\/");
+        return at == std::string::npos ? value : value.substr(at + 1);
+    };
+    auto lower = [](std::string value) {
+        for (char& c : value) if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        return value;
+    };
+    std::string name = lower(leaf(folder));
+    if (name == "usrdir") folder = ParentFolderPath(folder);
+    name = lower(leaf(folder));
+    if (name == "ps3_game") folder = ParentFolderPath(folder);
+    return NormalizeFolderPath(folder);
+}
+
 inline std::vector<std::string> ResolveEbootPathsForFolder(std::string folder) {
     folder = NormalizeFolderPath(std::move(folder));
     while (!folder.empty() && folder.back() == '\\' && folder.size() > 3) folder.pop_back();
@@ -416,6 +441,8 @@ inline void ClassifyScan(ScanResult& s) {
     s.readyPath.clear();
     s.encryptedPath.clear();
     s.sfoPath.clear();
+    s.storageRoot.clear();
+    s.discRoot.clear();
     s.isoPath.clear();
     s.isoNote.clear();
     for (auto const& c : s.candidates) {
@@ -423,6 +450,11 @@ inline void ClassifyScan(ScanResult& s) {
             c.verdict == EbootVerdict::ValidElf) {
             s.readyPath = c.path;
             s.titleId = c.titleId;
+            s.storageRoot = c.storageRoot;
+            s.discRoot = c.verdict == EbootVerdict::ValidIso
+                ? ParentFolderPath(c.isoPath.empty() ? c.path : c.isoPath)
+                : DiscRootForCandidate(c.path);
+            if (s.storageRoot.empty()) s.storageRoot = s.discRoot;
             if (c.verdict == EbootVerdict::ValidSfo) s.sfoPath = c.path;
             if (c.verdict == EbootVerdict::ValidIso) {
                 s.isoPath = c.isoPath.empty() ? c.path : c.isoPath;
@@ -445,8 +477,19 @@ inline void AttachIsoToScan(ScanResult& s) {
     s.isoNote.clear();
     const std::string& chosen = !s.readyPath.empty() ? s.readyPath : s.encryptedPath;
     if (chosen.empty()) return;
+    s.storageRoot.clear();
+    s.discRoot.clear();
     for (auto const& c : s.candidates)
-        if (c.path == chosen) { s.isoPath = c.isoPath; s.isoNote = c.isoNote; return; }
+        if (c.path == chosen) {
+            s.isoPath = c.isoPath;
+            s.isoNote = c.isoNote;
+            s.storageRoot = c.storageRoot;
+            s.discRoot = c.verdict == EbootVerdict::ValidIso
+                ? ParentFolderPath(c.isoPath.empty() ? c.path : c.isoPath)
+                : DiscRootForCandidate(c.path);
+            if (s.storageRoot.empty()) s.storageRoot = s.discRoot;
+            return;
+        }
 }
 
 inline std::string ParamSfoPathFor(std::string const& eboot) {

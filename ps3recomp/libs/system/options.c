@@ -17,6 +17,7 @@
 #include "ps3emu/options.h"
 #include "opt_ini.h"
 #include "../video/display_cfg.h"      /* window / monitor validators (header-only) */
+#include "../../runtime/platform/if2_host_stat.h"
 
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -101,18 +102,32 @@ static int file_read_all(const char* path, ini_buf* raw)
 
 static int path_is_dir(const char* p)
 {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     DWORD a = GetFileAttributesA(p);
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+#elif defined(PS3RECOMP_UWP)
+    IF2_STAT_T st;
+    return IF2_STAT(p, &st) == 0 && S_ISDIR(st.st_mode);
 #else
-    struct stat st;
-    return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+    IF2_STAT_T st;
+    return IF2_STAT(p, &st) == 0 && S_ISDIR(st.st_mode);
 #endif
 }
 
 static void full_path(const char* p, char* out, size_t n)
 {
-#ifdef _WIN32
+#if defined(PS3RECOMP_UWP)
+    char cwd[1024];
+    const int absolute = p && (p[0] == '\\' || p[0] == '/' ||
+        (p[0] && p[1] == ':' && (p[2] == '\\' || p[2] == '/')));
+    if (p && !absolute && uwp_getcwd(cwd, sizeof cwd)) {
+        const size_t len = strlen(cwd);
+        const char* sep = len && (cwd[len - 1] == '\\' || cwd[len - 1] == '/') ? "" : "\\";
+        snprintf(out, n, "%s%s%s", cwd, sep, p);
+    } else {
+        snprintf(out, n, "%s", p ? p : "");
+    }
+#elif defined(_WIN32)
     if (!GetFullPathNameA(p, (DWORD)n, out, NULL)) snprintf(out, n, "%s", p);
 #else
     snprintf(out, n, "%s", p);
@@ -123,7 +138,7 @@ static void full_path(const char* p, char* out, size_t n)
 static void exe_dir_file(const char* name, char* out, size_t n)
 {
     out[0] = 0;
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     char exe[MAX_PATH];
     DWORD k = GetModuleFileNameA(NULL, exe, MAX_PATH);
     char* slash = (k && k < MAX_PATH) ? strrchr(exe, '\\') : NULL;
@@ -173,7 +188,7 @@ static int file_replace(const char* path, const char* text, int enc)
     ok = (fclose(f) == 0) && ok;
     ini_buf_free(&bytes);
     if (!ok) { remove(tmp); return 0; }
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { remove(tmp); return 0; }
 #else
     if (rename(tmp, path) != 0) { remove(tmp); return 0; }

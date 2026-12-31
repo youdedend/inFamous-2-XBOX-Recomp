@@ -18,12 +18,29 @@
  * vectors before anything is decrypted -- see the note in edat.h.
  */
 
+#if !defined(_WIN32)
+#ifndef _POSIX_C_SOURCE
+#  define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "edat.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
 #include <sys/stat.h>
+#include "../../runtime/platform/if2_host_stat.h"
+
+static int edat_seek64(FILE* stream, uint64_t offset, int whence)
+{
+    if (offset > (uint64_t)INT64_MAX) {
+        errno = EINVAL;
+        return -1;
+    }
+    return if2_host_seek64(stream, (int64_t)offset, whence);
+}
 
 /* ---------------------------------------------------------------------------
  * AES-128
@@ -600,7 +617,7 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
                                        : data_base + (uint64_t)b * block_size;
 
         uint8_t meta[0x20];
-        if (fseek(in, (long)meta_off, SEEK_SET) != 0 ||
+        if (edat_seek64(in, meta_off, SEEK_SET) != 0 ||
             fread(meta, 1, meta_size, in) != meta_size) { rc = -9; break; }
 
         /* With FLAG_0x20 the stored hash is the xor of the two halves. */
@@ -615,7 +632,7 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
             len = file_size % block_size;
         uint64_t padded = (len + 15) & ~(uint64_t)15;
 
-        if (fseek(in, (long)data_off, SEEK_SET) != 0 ||
+        if (edat_seek64(in, data_off, SEEK_SET) != 0 ||
             fread(enc, 1, (size_t)padded, in) != padded) { rc = -10; break; }
 
         /* Block key. Version 0/1 seeds from zero and uses a zero CBC IV;
@@ -687,8 +704,8 @@ const char* edat_resolve(const char* host_path, char* buf, size_t cap)
 
     if ((size_t)snprintf(buf, cap, "%s.dec", host_path) >= cap) return host_path;
 
-    struct stat ss, ds;
-    if (stat(host_path, &ss) == 0 && stat(buf, &ds) == 0 && ds.st_mtime >= ss.st_mtime)
+    IF2_STAT_T ss, ds;
+    if (IF2_STAT(host_path, &ss) == 0 && IF2_STAT(buf, &ds) == 0 && ds.st_mtime >= ss.st_mtime)
         return buf;                                    /* cache still valid */
 
     if (edat_decrypt_file(host_path, buf) != 0) return host_path;

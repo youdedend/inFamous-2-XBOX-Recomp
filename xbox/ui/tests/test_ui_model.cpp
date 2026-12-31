@@ -44,6 +44,12 @@ int main() {
     scan.candidates.push_back(sfo);
     ClassifyScan(scan);
     Check(scan.status == GameStatus::Ready && scan.titleId == "BCUS98125", "scan classification");
+    sfo.storageRoot = "E:\\game";
+    sfo.path = "E:\\game\\PS3_GAME\\PARAM.SFO";
+    scan.candidates.clear();
+    scan.candidates.push_back(sfo);
+    ClassifyScan(scan);
+    Check(scan.storageRoot == "E:\\game" && scan.discRoot == "E:\\game", "selected candidate keeps its storage root");
     Check(If2UpdatePathFor("E:\\game", "BCES01143") == "E:\\game\\hdd0\\game\\BCES01143", "title-specific update path");
     scan.candidates.clear();
     ClassifyScan(scan);
@@ -56,6 +62,9 @@ int main() {
 
     Check(NormalizeFolderPath("E:/game/") == "E:\\game", "path normalization");
     Check(ParentFolderPath("E:\\game\\PS3_GAME") == "E:\\game", "parent path");
+    Check(DiscRootForCandidate("E:\\game\\PS3_GAME\\USRDIR\\EBOOT.elf") == "E:\\game", "disc layout root");
+    Check(DiscRootForCandidate("E:\\game\\USRDIR\\EBOOT.elf") == "E:\\game", "flattened layout root");
+    Check(DiscRootForCandidate("E:\\game\\PARAM.SFO") == "E:\\game", "SFO layout root");
     Check(ParseSavedGamePath("  E:\\game\r\n") == "E:\\game", "saved path parse");
     Check(ParseSavedGamePath("E:\\game\nBAD") == "E:\\game", "saved path ignores extra lines");
     const std::string saved = SerializeSavedGamePath("E:\\game\nBAD");

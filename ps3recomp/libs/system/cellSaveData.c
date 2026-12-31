@@ -2,8 +2,9 @@
  * ps3recomp - cellSaveData HLE implementation
  *
  * Game save data management with callback-driven flow.
- * Save data is stored under: {root}/gamedata/dev_hdd0/home/00000001/savedata/{dirName}/
- * ({root} is the working directory; PS3_SAVEDATA_DIR replaces the whole path.)
+ * Desktop save data is stored under {root}/gamedata/dev_hdd0/home/00000001/savedata/{dirName}/
+ * ({root} is the working directory).  UWP uses the configured absolute HDD or
+ * LocalState hdd0 root instead; PS3_SAVEDATA_DIR replaces the whole path.
  *
  * The on-disk layout is RPCS3's: a binary PARAM.SFO (PSF) next to the title's
  * own files, unencrypted, so a save directory copies between RPCS3's
@@ -17,6 +18,13 @@
  * save the last call loaded or wrote (ps3_savedata_last_op).
  */
 
+#if !defined(_WIN32)
+/* Make fseeko/ftello/ftruncate declarations visible in strict C builds. */
+#ifndef _POSIX_C_SOURCE
+#  define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "cellSaveData.h"
 #include "ps3emu/guest_call.h"
 #include "../../runtime/ppu/ppu_memory.h"
@@ -29,6 +37,7 @@
 #include <sys/stat.h>
 #include <errno.h>
 #include <time.h>
+#include "../../runtime/platform/if2_host_stat.h"
 
 /* glibc's <sys/stat.h> exposes st_atime/st_mtime/st_ctime as macros (st_atim.tv_sec
  * etc.) that collide with the identically named members of CellSaveData*Stat; undef
@@ -44,13 +53,21 @@
 #  undef st_ctime
 #endif
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 #  include <windows.h>
 #  include <io.h>
 #  include <direct.h>
 #  define HOST_MKDIR(p) _mkdir(p)
 #  define HOST_STAT     _stat64
 #  define HOST_STAT_T   struct __stat64
+#elif defined(PS3RECOMP_UWP)
+#  include <unistd.h>
+#  include <dirent.h>
+#  include <sys/types.h>
+#  include "uwp_vfs_paths.h"
+#  define HOST_MKDIR(p) uwp_mkdir((p), 0755)
+#  define HOST_STAT     IF2_STAT
+#  define HOST_STAT_T   IF2_STAT_T
 #else
 #  include <unistd.h>
 #  include <dirent.h>
@@ -73,26 +90,74 @@ static volatile long s_savedata_busy;
 int ps3_savedata_busy(void) { return __atomic_load_n(&s_savedata_busy, __ATOMIC_ACQUIRE) != 0; }
 static void savedata_busy(int d) { __atomic_add_fetch(&s_savedata_busy, (long)d, __ATOMIC_SEQ_CST); }
 
+#ifdef PS3RECOMP_UWP
+static int savedata_uwp_absolute(const char* path)
+{
+    return path && (path[0] == '/' || path[0] == '\\' ||
+        (path[0] && path[1] == ':' && (path[2] == '/' || path[2] == '\\')));
+}
+
+static void savedata_uwp_join(char* out, size_t cap, const char* base, const char* suffix)
+{
+    if (!savedata_uwp_absolute(base) || !suffix || !*suffix ||
+        if2_uwp_join_root(base, suffix, out, cap) != 0) {
+        if (out && cap) out[0] = 0;
+    }
+}
+#endif
+
 /* The savedata directory. PS3_SAVEDATA_DIR replaces it, so a run can be
  * pointed at a folder of saved checkpoints without touching the player's own
- * saves. The resolved path is logged once because the default is relative to
- * the working directory: started from build\, the exe saves into
- * build\gamedata, not the project's gamedata. */
+ * saves.  UWP never falls back to the process working directory: its default
+ * follows the configured HDD root (or LocalState's hdd0 fallback).  An
+ * unresolved root is an empty string and every path constructor fails closed. */
 static const char* save_root(void)
 {
     if (!s_save_root_checked) {
         s_save_root_checked = 1;
         const char* env = getenv("PS3_SAVEDATA_DIR");
-        if (env && *env) snprintf(s_save_root, sizeof s_save_root, "%s", env);
-        char full[1024];
-#ifdef _WIN32
-        if (!_fullpath(full, s_save_root, sizeof full))
+        const int explicit_dir = env && *env;
+#ifdef PS3RECOMP_UWP
+        if (explicit_dir) {
+            if (savedata_uwp_absolute(env))
+                snprintf(s_save_root, sizeof s_save_root, "%s", env);
+            else {
+                const char* base = getenv("IF2_LOCAL_STATE_ROOT");
+                if (!base || !*base) base = getenv("PS3_HDD0_ROOT");
+                if (!base || !*base) base = getenv("PS3_VFS_ROOT");
+                savedata_uwp_join(s_save_root, sizeof s_save_root, base, env);
+            }
+        } else {
+            const char* hdd0 = getenv("PS3_HDD0_ROOT");
+            const char* local = getenv("IF2_LOCAL_STATE_ROOT");
+            if (hdd0 && *hdd0)
+                savedata_uwp_join(s_save_root, sizeof s_save_root, hdd0,
+                                  "home/00000001/savedata");
+            else if (local && *local)
+                savedata_uwp_join(s_save_root, sizeof s_save_root, local,
+                                  "hdd0/home/00000001/savedata");
+            else
+                /* Do not invent a second HDD layout from the disc root: the
+                 * VFS mapper also requires an explicit HDD or LocalState root. */
+                s_save_root[0] = 0;
+        }
+#elif defined(_WIN32)
+        if (explicit_dir) snprintf(s_save_root, sizeof s_save_root, "%s", env);
 #else
-        if (!realpath(s_save_root, full))
+        if (explicit_dir) snprintf(s_save_root, sizeof s_save_root, "%s", env);
 #endif
+        char full[1024];
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
+        if (!_fullpath(full, s_save_root, sizeof full))
             snprintf(full, sizeof full, "%s", s_save_root);
-        printf("[cellSaveData] savedata directory: %s%s\n", full,
-               env && *env ? " (PS3_SAVEDATA_DIR)" : "");
+#elif !defined(_WIN32) && !defined(PS3RECOMP_UWP)
+        if (!realpath(s_save_root, full))
+            snprintf(full, sizeof full, "%s", s_save_root);
+#else
+        snprintf(full, sizeof full, "%s", s_save_root);
+#endif
+        printf("[cellSaveData] savedata directory: %s%s\n",
+               full[0] ? full : "<unresolved>", explicit_dir ? " (PS3_SAVEDATA_DIR)" : "");
     }
     return s_save_root;
 }
@@ -179,6 +244,7 @@ static int savedata_env_flag(const char* name)
 /* Ensure directory (and parents) exist */
 static void ensure_dirs(const char* path)
 {
+    if (!path || !*path) return;
     char tmp[1024];
     strncpy(tmp, path, sizeof(tmp) - 1);
     tmp[sizeof(tmp) - 1] = '\0';
@@ -196,7 +262,12 @@ static void ensure_dirs(const char* path)
 
 static void build_save_path(char* buf, size_t buf_size, const char* dirName)
 {
-    snprintf(buf, buf_size, "%s/%s", save_root(), dirName);
+    if (!buf || !buf_size) return;
+    buf[0] = 0;
+    const char* root = save_root();
+    if (!root || !*root || !dirName || !*dirName) return;
+    const int written = snprintf(buf, buf_size, "%s/%s", root, dirName);
+    if (written < 0 || (size_t)written >= buf_size) { buf[0] = 0; return; }
 #ifdef _WIN32
     for (char* p = buf; *p; p++) {
         if (*p == '/') *p = '\\';
@@ -248,21 +319,22 @@ static int dir_has_save(const char* path)
 
 static void path_join(char* out, size_t n, const char* dir, const char* name)
 {
-    snprintf(out, n, "%s/%s", dir, name);
+    if (!out || !n) return;
+    out[0] = 0;
+    /* An empty directory is an unresolved save root, not permission to write
+     * a file at the filesystem root.  Also reject truncation rather than
+     * silently operating on a different path. */
+    if (!dir || !*dir || !name || !*name) return;
+    const int written = snprintf(out, n, "%s/%s", dir, name);
+    if (written < 0 || (size_t)written >= n) { out[0] = 0; return; }
 #ifdef _WIN32
     for (char* p = out; *p; p++) if (*p == '/') *p = '\\';
 #endif
 }
 
-static int file_exists(const char* path)
-{
-    HOST_STAT_T st;
-    return HOST_STAT(path, &st) == 0;
-}
-
 static void host_times(const HOST_STAT_T* st, s64* a, s64* m, s64* c)
 {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(PS3RECOMP_UWP)
     *a = (s64)st->st_atime; *m = (s64)st->st_mtime; *c = (s64)st->st_ctime;
 #elif defined(__APPLE__)
 /* Darwin names the sub-second stat fields st_*timespec, not glibc's st_*tim. */
@@ -276,7 +348,7 @@ static void host_times(const HOST_STAT_T* st, s64* a, s64* m, s64* c)
 /* Directory rename that works for directories on every host. */
 static int host_rename(const char* from, const char* to)
 {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     return MoveFileExA(from, to, 0) ? 0 : -1;
 #else
     return rename(from, to);
@@ -328,7 +400,7 @@ static void names_free(savedata_names* s)
 static int list_dir(const char* path, savedata_names* out)
 {
     memset(out, 0, sizeof *out);
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     char search[1024];
     snprintf(search, sizeof search, "%s\\*", path);
     for (char* p = search; *p; p++) if (*p == '/') *p = '\\';
@@ -356,25 +428,36 @@ static int list_dir(const char* path, savedata_names* out)
     return 0;
 }
 
-/* Delete a save directory: its files, then the directory. Saves are flat; a
- * subdirectory is left alone, and the failed rmdir is logged. */
-static void remove_save_dir(const char* path)
+/* Delete a save directory: its files, then the directory.  Return failure if
+ * any unlink or the final rmdir fails; callers must not treat a partially
+ * removed recovery directory as a successful cleanup.  Saves are flat, so a
+ * subdirectory is left alone and makes the removal fail closed. */
+static int remove_save_dir(const char* path)
 {
     savedata_names s;
-    if (list_dir(path, &s) < 0) return;
+    if (list_dir(path, &s) < 0) return -1;
+    int failed = 0;
     char full[1024];
     for (u32 i = 0; i < s.n; i++) {
-        if (s.dir[i]) continue;
+        if (s.dir[i]) { failed = 1; continue; }
         path_join(full, sizeof full, path, s.v[i]);
-        remove(full);
+        if (remove(full) != 0) failed = 1;
     }
     names_free(&s);
-#ifdef _WIN32
+    if (failed) {
+        printf("[cellSaveData] could not completely remove '%s'\n", path);
+        return -1;
+    }
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     if (_rmdir(path) != 0)
 #else
     if (rmdir(path) != 0)
 #endif
+    {
         printf("[cellSaveData] could not remove '%s'\n", path);
+        return -1;
+    }
+    return 0;
 }
 
 static int copy_file(const char* from, const char* to)
@@ -757,33 +840,55 @@ static s32 savedata_commit(const char* dirName, const char* stage, const char* p
     char oldn[64], old[1024];
     snprintf(oldn, sizeof oldn, ".%s.old", dirName);
     build_save_path(old, sizeof old, oldn);
-    if (dir_exists(old)) remove_save_dir(old);
-    const int had = dir_exists(path);
-    if (!had || host_rename(path, old) == 0) {
-        if (host_rename(stage, path) == 0) {
-            if (had) remove_save_dir(old);
-            return CELL_OK;
+    int had = dir_exists(path);
+    if (dir_exists(old)) {
+        /* An old directory is a recovery copy, never disposable scratch.
+         * If the live directory is absent, try to restore it.  If both exist,
+         * a PARAM.SFO in the live directory identifies the completed generation
+         * left by a crash after the staged rename; only then may the old copy
+         * be cleaned up.  Otherwise retain both and abort. */
+        if (had && dir_has_save(path)) {
+            if (remove_save_dir(old) != 0) {
+                printf("[cellSaveData] '%s': recovery cleanup incomplete; write aborted\n", dirName);
+                return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+            }
+        } else if (!had && host_rename(old, path) == 0) had = 1;
+        else {
+            printf("[cellSaveData] '%s': recovery directory retained; write aborted\n", dirName);
+            return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
         }
-        if (had) host_rename(old, path);
     }
-    /* A rename can be refused (on Windows, by any open handle into the save):
-     * fall back to updating the directory in place. */
-    printf("[cellSaveData] '%s': directory swap refused, writing in place\n", dirName);
-    ensure_dirs(path);
-    savedata_names s;
-    char a[1024], b[1024];
-    if (list_dir(path, &s) == 0) {
-        for (u32 i = 0; i < s.n; i++) {
-            if (s.dir[i]) continue;
-            path_join(a, sizeof a, stage, s.v[i]);
-            path_join(b, sizeof b, path, s.v[i]);
-            if (!file_exists(a)) remove(b);
+    if (had && host_rename(path, old) != 0) {
+        /* Do not overwrite the live save in place after a refused rename.
+         * The live directory is still in place; leave the staged directory for
+         * diagnosis/recovery. */
+        printf("[cellSaveData] '%s': could not preserve the previous save; write aborted\n",
+               dirName);
+        return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+    }
+    if (host_rename(stage, path) == 0) {
+        if (had && remove_save_dir(old) != 0) {
+            /* The new save is complete.  Keep the old generation for recovery
+             * and report the cleanup problem, but do not turn a successful
+             * commit into a failed save that the title will retry. */
+            printf("[cellSaveData] '%s': new save installed; old recovery cleanup incomplete\n",
+                   dirName);
         }
-        names_free(&s);
+        return CELL_OK;
     }
-    const int bad = copy_save_files(stage, path) != 0;
-    remove_save_dir(stage);
-    return bad ? CELL_SAVEDATA_ERROR_ACCESS_ERROR : CELL_OK;
+
+    if (had && host_rename(old, path) == 0) {
+        printf("[cellSaveData] '%s': staged save refused; previous save restored\n",
+               dirName);
+        if (remove_save_dir(stage) != 0)
+            printf("[cellSaveData] '%s': staged directory cleanup incomplete\n", dirName);
+    } else {
+        /* If rollback itself fails, retain both directories.  In particular,
+         * never delete old: it may be the only complete copy of the save. */
+        printf("[cellSaveData] '%s': staged save refused; recovery directories retained\n",
+               dirName);
+    }
+    return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
 }
 
 /* ---------------------------------------------------------------------------
@@ -1303,10 +1408,12 @@ static u32 enumerate_save_files(const char* save_path, const savedata_files* fil
 static int file_truncate(FILE* fp, u64 len)
 {
     if (fflush(fp) != 0) return -1;
-#ifdef _WIN32
-    return _chsize_s(_fileno(fp), (long long)len) == 0 ? 0 : -1;
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
+    return len <= (u64)INT64_MAX && _chsize_s(_fileno(fp), (long long)len) == 0 ? 0 : -1;
+#elif defined(PS3RECOMP_UWP)
+    return len <= (u64)INT64_MAX && uwp_ftruncate(fileno(fp), (int64_t)len) == 0 ? 0 : -1;
 #else
-    return ftruncate(fileno(fp), (off_t)len);
+    return if2_host_ftruncate64(fileno(fp), len);
 #endif
 }
 
@@ -1341,12 +1448,10 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set,
             printf("[cellSaveData] file read: cannot open '%s'\n", file_path);
             return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
         }
-        if (set->fileOffset > 0) {
-#ifdef _MSC_VER
-            _fseeki64(fp, (long long)set->fileOffset, SEEK_SET);
-#else
-            fseeko(fp, (off_t)set->fileOffset, SEEK_SET);
-#endif
+        if (set->fileOffset > 0 &&
+            if2_host_seek64(fp, (int64_t)set->fileOffset, SEEK_SET) != 0) {
+            fclose(fp);
+            return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
         }
         size_t read_size = (size_t)set->fileSize;
         if (read_size > set->fileBufSize) read_size = set->fileBufSize;
@@ -1370,12 +1475,10 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set,
             printf("[cellSaveData] file write: cannot open '%s'\n", file_path);
             return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
         }
-        if (set->fileOffset > 0) {
-#ifdef _MSC_VER
-            _fseeki64(fp, (long long)set->fileOffset, SEEK_SET);
-#else
-            fseeko(fp, (off_t)set->fileOffset, SEEK_SET);
-#endif
+        if (set->fileOffset > 0 &&
+            if2_host_seek64(fp, (int64_t)set->fileOffset, SEEK_SET) != 0) {
+            fclose(fp);
+            return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
         }
         size_t write_size = (size_t)set->fileSize;
         if (write_size > set->fileBufSize) write_size = set->fileBufSize;
@@ -1726,6 +1829,9 @@ static s32 savedata_fixed_body(int is_save, CellSaveDataSetList* setList,
         SAVEDATA_REJECT(CELL_SAVEDATA_ERROR_PARAM, "setList/setBuf/funcFixed is NULL");
     if (!g_ps3_guest_caller)
         SAVEDATA_REJECT(CELL_SAVEDATA_ERROR_INTERNAL, "no guest caller installed");
+    const char* root = save_root();
+    if (!root || !*root)
+        SAVEDATA_REJECT(CELL_SAVEDATA_ERROR_ACCESS_ERROR, "no absolute savedata root");
     u32 dir_max = vm_read32((u32)(uintptr_t)setBuf);
     if (dir_max > CELL_SAVEDATA_DIRLIST_MAX)
         SAVEDATA_REJECT(CELL_SAVEDATA_ERROR_PARAM, "dirListMax over CELL_SAVEDATA_DIRLIST_MAX");

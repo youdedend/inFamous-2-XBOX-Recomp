@@ -42,12 +42,18 @@
 #include <vector>
 
 #include "dryrun_guest.h"
+#include "if2_boot_log.h"
 #include "if2_graphics.h"
 #include "if2_platform.h"
 #include "if2_sfo.h"
 #include "ui/ui_d3d12.h"
 #include "ui/ui_model.h"
+#include "uwp_vfs_paths.h"
 #include "xbox_hardware_tier.h"
+
+// Keep this declaration narrow: including uwp_fs.h here would install its
+// POSIX route macros in the WinRT shell translation unit.
+extern "C" void uwp_fs_probe_usb(const char* subdir, char* out_buf, size_t cap);
 
 namespace {
 
@@ -283,6 +289,13 @@ std::vector<DirectoryEntry> ListDirectory(std::wstring const& path, bool& access
 
 } // namespace
 
+// C runtime diagnostics use the same durable, bounded log as the shell.  The
+// logger is intentionally a thin sink: formatting stays in boot_log.c and all
+// file access remains in BootLog's existing FromAppW path.
+extern "C" void if2_boot_log_write(const char* text) {
+    if (text) BootLog::Instance().Write(text);
+}
+
 struct XboxShell : winrt::implements<XboxShell, IFrameworkViewSource, IFrameworkView> {
     IFrameworkView CreateView() { return *this; }
     ~XboxShell() {
@@ -296,6 +309,9 @@ struct XboxShell : winrt::implements<XboxShell, IFrameworkViewSource, IFramework
         try {
             m_localRoot = winrt::Windows::Storage::ApplicationData::Current().LocalFolder().Path();
             BootLog::Instance().Open(m_localRoot);
+            const std::string localRoot = Narrow(m_localRoot);
+            if (!localRoot.empty() && _putenv_s("IF2_LOCAL_STATE_ROOT", localRoot.c_str()) != 0)
+                LogLine("XboxShell: could not publish LocalState VFS root");
         } catch (winrt::hresult_error const& e) {
             Log("XboxShell: LocalState unavailable 0x%08X", (unsigned)e.code().value);
         }
@@ -632,6 +648,7 @@ private:
             if (!ReadBytes(Widen(path), magic, 20)) continue;
             xbox::ui::EbootCandidate candidate;
             candidate.path = path;
+            candidate.storageRoot = xbox::ui::NormalizeFolderPath(root);
             candidate.verdict = xbox::ui::ClassifyMagic(magic.data(), magic.size());
             std::copy(magic.begin(), magic.end(), candidate.magic);
             if (candidate.verdict == xbox::ui::EbootVerdict::EncryptedSelf)
@@ -647,6 +664,7 @@ private:
             const std::string id = ReadTitleId(Widen(path));
             if (id.empty()) continue;
             auto candidate = xbox::ui::If2SfoCandidate(path, id);
+            candidate.storageRoot = xbox::ui::NormalizeFolderPath(root);
             if (!xbox::ui::If2TitleIdSupported(id)) scan.diagnostics.push_back(candidate.note);
             else scan.candidates.push_back(std::move(candidate));
         }
@@ -662,7 +680,9 @@ private:
         for (auto const& entry : entries) {
             if (entry.directory) continue;
             if (!xbox::ui::IsIsoFilename(Narrow(entry.name))) continue;
-            scan.candidates.push_back(xbox::ui::If2IsoCandidate(Narrow(entry.path)));
+            auto candidate = xbox::ui::If2IsoCandidate(Narrow(entry.path));
+            candidate.storageRoot = xbox::ui::NormalizeFolderPath(root);
+            scan.candidates.push_back(std::move(candidate));
         }
     }
 
@@ -696,16 +716,25 @@ private:
                 roots.push_back(Narrow(Join(m_localRoot, L"game")));
                 roots.push_back(Narrow(Join(m_localRoot, L"PS3_GAME")));
             }
+            // FromApp probing is the only reachability test that is valid for
+            // removable media in AppContainer.  These are bounded, explicit
+            // candidates; no recursive walk or automatic launch is performed.
+            for (const char* subdir : {"BCUS98125", "PS3_GAME"}) {
+                char usb_root[512] = {};
+                uwp_fs_probe_usb(subdir, usb_root, sizeof usb_root);
+                if (!usb_root[0]) continue;
+                const std::string candidate = xbox::ui::NormalizeFolderPath(usb_root);
+                if (std::find(roots.begin(), roots.end(), candidate) == roots.end())
+                    roots.push_back(candidate);
+            }
         }
         for (auto const& root : roots) ProbeRoot(root, scan);
         xbox::ui::ClassifyScan(scan);
         xbox::ui::AttachIsoToScan(scan);
-        for (auto const& root : roots) {
-            if (scan.updatePresent) break;
-            CheckUpdate(scan, root);
-        }
+        const std::string selectedStorage = !scan.storageRoot.empty() ? scan.storageRoot : scan.discRoot;
+        if (!selectedStorage.empty()) CheckUpdate(scan, selectedStorage);
         if (!scan.updatePresent && !scan.titleId.empty())
-            scan.updatePath = xbox::ui::If2UpdatePathFor(roots.empty() ? std::string() : roots.front(), scan.titleId);
+            scan.updatePath = xbox::ui::If2UpdatePathFor(selectedStorage, scan.titleId);
         m_ui.SetScan(scan);
         Log("Scanner: roots=%zu candidates=%zu status=%d title=%s",
             scan.roots.size(), scan.candidates.size(), (int)scan.status, scan.titleId.c_str());
@@ -811,6 +840,64 @@ private:
         }
     }
 
+    bool PublishVfsRoots() {
+        xbox::ui::ScanResult const& scan = m_ui.scan();
+        if (scan.status != xbox::ui::GameStatus::Ready || scan.readyPath.empty()) return false;
+        const std::string disc = xbox::ui::NormalizeFolderPath(scan.discRoot);
+        const std::string storage = xbox::ui::NormalizeFolderPath(
+            scan.storageRoot.empty() ? scan.discRoot : scan.storageRoot);
+        auto isDirectory = [](std::string const& path) {
+            bool directory = false;
+            return !path.empty() && PathInfo(Widen(path), directory) && directory;
+        };
+        if (!if2_uwp_host_root_ok(disc.c_str()) || !if2_uwp_host_root_ok(storage.c_str())) {
+            LogLine("VFS: selected storage roots must be absolute");
+            return false;
+        }
+        if (!isDirectory(disc)) {
+            Log("VFS: selected disc root is unavailable: %s", disc.c_str());
+            return false;
+        }
+        if (!isDirectory(storage)) {
+            Log("VFS: selected storage root is unavailable: %s", storage.c_str());
+            return false;
+        }
+        if (!m_localRoot.empty() && _putenv_s("IF2_LOCAL_STATE_ROOT", Narrow(m_localRoot).c_str()) != 0) {
+            LogLine("VFS: could not publish LocalState root");
+            return false;
+        }
+
+        const std::string hdd0 = Join(storage, "hdd0");
+        const std::string hdd1 = Join(storage, "hdd1");
+        const std::string iso = scan.isoPath;
+        struct Publication { const char* name; const char* value; };
+        const Publication values[] = {
+            {"PS3_VFS_ROOT", disc.c_str()},
+            {"PS3_HDD0_ROOT", hdd0.c_str()},
+            {"PS3_HDD1_ROOT", hdd1.c_str()},
+            // Always replace this value: an ISO from an earlier selection must
+            // not silently become the disc for a folder launch.
+            {"PS3_ISO_PATH", iso.c_str()},
+        };
+        for (auto const& value : values) {
+            if (_putenv_s(value.name, value.value) != 0) {
+                Log("VFS: could not publish %s", value.name);
+                return false;
+            }
+        }
+        Log("VFS: disc=%s storage=%s hdd0=%s hdd1=%s iso=%s",
+            disc.c_str(), storage.c_str(), hdd0.c_str(), hdd1.c_str(),
+            iso.empty() ? "(folder launch)" : iso.c_str());
+        // Firmware and removable-device paths are deliberately not inferred
+        // from a game folder.  An operator can supply PS3_DEV_FLASH and
+        // PS3_USB_ROOT explicitly; otherwise those guest devices stay closed.
+        if (!std::getenv("PS3_DEV_FLASH") || !*std::getenv("PS3_DEV_FLASH"))
+            LogLine("VFS: PS3_DEV_FLASH is not configured; /dev_flash is unavailable");
+        if (!std::getenv("PS3_USB_ROOT") || !*std::getenv("PS3_USB_ROOT"))
+            LogLine("VFS: PS3_USB_ROOT is not configured; /dev_usb* is unavailable");
+        return true;
+    }
+
     void RunDryRun() {
         if (m_ui.status() != xbox::ui::GameStatus::Ready) {
             m_ui.SetLaunchError("Dry-run requires a supported SFO, ELF, or ISO candidate");
@@ -823,6 +910,11 @@ private:
         if (!mode || std::strcmp(mode, "1") != 0) {
             m_ui.SetLaunchError("Dry-run requires IF2_UWP_DRYRUN=1; guest runtime is not linked in Round 1");
             LogLine("Dry-run: refused without IF2_UWP_DRYRUN=1");
+            return;
+        }
+        if (!PublishVfsRoots()) {
+            m_ui.SetLaunchError("Dry-run could not validate and publish the selected VFS/HDD roots");
+            LogLine("Dry-run: refused because storage roots were not published");
             return;
         }
         LogLine("Dry-run: checking AppContainer shell; no PS3 guest code is linked");

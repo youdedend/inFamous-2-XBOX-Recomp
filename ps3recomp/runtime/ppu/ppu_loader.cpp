@@ -3984,6 +3984,7 @@ extern "C" uint32_t ppu_load_elf(const char* path)
       /* PPU_GUARD_AT_MS=<ms>: arm it from a timer instead, in line mode (only
        * the watched 32-byte line is reported, with its value after each write;
        * PPU_GUARD_MAX caps the lines, default 400). */
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
       if (ge && *ge && getenv("PPU_GUARD_AT_MS")) {
           struct GA { static DWORD WINAPI go(LPVOID p) {
               const unsigned long ms = strtoul(getenv("PPU_GUARD_AT_MS"), 0, 0);
@@ -3993,7 +3994,9 @@ extern "C" uint32_t ppu_load_elf(const char* path)
               ppu_guard_page((uint32_t)(uintptr_t)p);
               return 0; } };
           CloseHandle(CreateThread(0, 0, GA::go, (LPVOID)(uintptr_t)strtoul(ge, 0, 16), 0, 0));
-      } else if (ge && *ge) ppu_guard_page((uint32_t)strtoul(ge, 0, 16)); }
+      } else
+#endif
+      if (ge && *ge) ppu_guard_page((uint32_t)strtoul(ge, 0, 16)); }
 
     /* PPU_KEEP_EA=<hex>[:<len>] -- snapshot that guest range at load time and
      * restore it continuously. A PROBE, NOT A FIX: it fights the guest for

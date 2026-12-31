@@ -438,7 +438,7 @@ int64_t sys_event_queue_receive(ppu_context* ctx)
      * advances to content. Dump its guest call chain to identify the frame-loop
      * function + the value it waits on. Fires a few times. YDKJ_Q23STACK. */
     if ((queue_id == 2 || queue_id == 3) && getenv("YDKJ_Q23STACK")) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
         static int _gs23 = 0; if (_gs23++ < 4) {
             void* fr[48]; unsigned short n=RtlCaptureStackBackTrace(0,48,fr,0);
             char* base=(char*)GetModuleHandleA(0);

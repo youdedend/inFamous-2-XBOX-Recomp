@@ -13,13 +13,26 @@
 #include <errno.h>
 #include <sys/types.h>
 #include <sys/stat.h>
+#include "../platform/if2_host_stat.h"
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
   #include <direct.h>
   #include <io.h>
   #define stat _stat64
   #define S_ISDIR(m) (((m) & _S_IFDIR) != 0)
   #define S_ISREG(m) (((m) & _S_IFREG) != 0)
+#elif defined(PS3RECOMP_UWP)
+  #if defined(_WIN32)
+    #include "uwp_include/unistd.h"
+  #else
+    #include <unistd.h>
+  #endif
+  #include "uwp_vfs_paths.h"
+  #include "ps3emu/boot_log.h"
+  #include <time.h>
+  /* if2_host_stat.h selects the 64-bit UWP result type and installs the
+   * function-like path routes.  Stat/fstat calls below use IF2_STAT/IF2_FSTAT
+   * explicitly so their result type always matches the adapter. */
 #else
   #include <unistd.h>
   #include <dirent.h>
@@ -103,8 +116,8 @@ static void fs_normalize_sep(char* p) {
  * their own translation (see docs), and a guest path can arrive at any of them. */
 void ps3_vfs_ps3game_fallback(char* path, size_t cap)
 {
-    struct stat st;
-    if (!path || !*path || stat(path, &st) == 0)
+    IF2_STAT_T st;
+    if (!path || !*path || IF2_STAT(path, &st) == 0)
         return;
     char* p = strstr(path, "/PS3_GAME/");
     if (!p) {
@@ -120,7 +133,7 @@ void ps3_vfs_ps3game_fallback(char* path, size_t cap)
         memcpy(alt, path, head);
         snprintf(alt + head, sizeof alt - head, "/PS3_GAME%s", u);
         fs_normalize_sep(alt);
-        if (stat(alt, &st) == 0) snprintf(path, cap, "%s", alt);
+        if (IF2_STAT(alt, &st) == 0) snprintf(path, cap, "%s", alt);
         return;
     }
     char alt[1024];
@@ -129,7 +142,7 @@ void ps3_vfs_ps3game_fallback(char* path, size_t cap)
         return;
     memcpy(alt, path, head);
     snprintf(alt + head, sizeof alt - head, "/%s", p + 10);
-    if (stat(alt, &st) != 0)
+    if (IF2_STAT(alt, &st) != 0)
         return;
     snprintf(path, cap, "%s", alt);
 }
@@ -138,8 +151,8 @@ void ps3_vfs_ps3game_fallback(char* path, size_t cap)
  * there can succeed). Used to keep /dev_hdd0 on the cellFs layer's tree. */
 static int fs_path_or_parent_exists(const char* path)
 {
-    struct stat st;
-    if (stat(path, &st) == 0)
+    IF2_STAT_T st;
+    if (IF2_STAT(path, &st) == 0)
         return 1;
     char dir[1024];
     snprintf(dir, sizeof dir, "%s", path);
@@ -151,11 +164,31 @@ static int fs_path_or_parent_exists(const char* path)
     while (cut > dir + 1 && (cut[-1] == '/' || cut[-1] == '\\'))
         cut--;                                /* "USRDIR//ne.bv": stat() rejects "USRDIR\" */
     *cut = '\0';
-    return stat(dir, &st) == 0 && S_ISDIR(st.st_mode);
+    return IF2_STAT(dir, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_size)
 {
+#ifdef PS3RECOMP_UWP
+    If2UwpVfsRoots roots;
+    roots.disc = getenv("PS3_VFS_ROOT");
+    roots.hdd0 = getenv("PS3_HDD0_ROOT");
+    roots.hdd1 = getenv("PS3_HDD1_ROOT");
+    roots.local_state = getenv("IF2_LOCAL_STATE_ROOT");
+    roots.flash = getenv("PS3_DEV_FLASH");
+    roots.usb = getenv("PS3_USB_ROOT");
+    if (!host_path || host_path_size <= 0) return;
+    if (if2_uwp_vfs_map(&roots, ps3_path, host_path, (size_t)host_path_size) != 0) {
+        host_path[0] = '\0';
+        ds_boot_log_c("[vfs] rejected syscall guest path %s", ps3_path ? ps3_path : "<null>");
+        return;
+    }
+    fs_normalize_sep(host_path);
+    if (strncmp(ps3_path, "/dev_bdvd", 9) == 0 || strncmp(ps3_path, "/app_home", 9) == 0 ||
+        strncmp(ps3_path, "/PS3_GAME", 9) == 0)
+        ps3_vfs_ps3game_fallback(host_path, (size_t)host_path_size);
+    return;
+#else
     /* Lazily adopt PS3_VFS_ROOT if the root is still the default ".", so this
      * sys_fs layer points at the same place as the cellFs layer (ppu_vfs_root). */
     if (g_sys_fs_root[0] == '.' && g_sys_fs_root[1] == '\0') {
@@ -286,14 +319,14 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
      * install tree the guest opens. If the primary path doesn't exist but a
      * USRDIR-relative path under <root>/extracted does, use that. Additive: only
      * affects paths unresolved at the primary location. */
-    struct stat st;
-    if (stat(host_path, &st) != 0) {
+    IF2_STAT_T st;
+    if (IF2_STAT(host_path, &st) != 0) {
         const char* usr = strstr(ps3_path, "/USRDIR/");
         if (usr) {
             char alt[1024];
             snprintf(alt, sizeof(alt), "%s/extracted/USRDIR/%s", g_sys_fs_root, usr + 8);
             fs_normalize_sep(alt);
-            if (stat(alt, &st) == 0)
+            if (IF2_STAT(alt, &st) == 0)
                 snprintf(host_path, (size_t)host_path_size, "%s", alt);
         }
     }
@@ -313,14 +346,15 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
     /* Use the STRIPPED path and do not require a relative spelling: the title
      * reports Working Path "/" and opens "/Data/Resources/first.xml", which is
      * absolute but still means "relative to my USRDIR". */
-    if (stat(host_path, &st) != 0) {
+    if (IF2_STAT(host_path, &st) != 0) {
         char alt2[1024];
         snprintf(alt2, sizeof(alt2), "%s/USRDIR/%s", g_sys_fs_root, rel);
         fs_normalize_sep(alt2);
-        if (stat(alt2, &st) == 0)
+        if (IF2_STAT(alt2, &st) == 0)
             snprintf(host_path, (size_t)host_path_size, "%s", alt2);
     }
     ps3_vfs_ps3game_fallback(host_path, (size_t)host_path_size);
+#endif
 }
 
 /* ---------------------------------------------------------------------------
@@ -345,12 +379,13 @@ int64_t sys_fs_open(ppu_context* ctx)
     const char* ps3_path = (const char*)vm_to_host(path_addr);
     char host_path[1024];
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+    if (!host_path[0]) return (int64_t)(int32_t)CELL_ENOENT;
 
     { extern char* getenv(const char*); if (getenv("FLOW_TITLEOPEN") && ps3_path && strstr(ps3_path, "Titles")) {
         size_t _l = strlen(ps3_path);
         fprintf(stderr, "[TITLEOPEN] path='%s' (len=%zu, ends_slash=%d) guest_lr=0x%08X\n",
                 ps3_path, _l, (_l && ps3_path[_l-1]=='/')?1:0, (uint32_t)ctx->lr); fflush(stderr);
-#ifdef _WIN32
+#if SYS_FS_DESKTOP_WIN32
         { char* mb=(char*)GetModuleHandleA(0); void* bt[30]; unsigned short fr=RtlCaptureStackBackTrace(0,30,bt,0);
           char ln[820]; int p=snprintf(ln,sizeof ln,"[TITLEOPEN-bt] rva:");
           for(unsigned short i=0;i<fr;i++) p+=snprintf(ln+p,sizeof(ln)-p," %llX",(unsigned long long)((char*)bt[i]-mb));
@@ -473,15 +508,15 @@ int64_t sys_fs_open(ppu_context* ctx)
      * libs/filesystem/cellFs.c and runtime/ppu/ppu_fs.cpp already answer this
      * correctly; sys_fs is the third filesystem path and never got it. */
     if (!fp) {
-        struct stat _sd;
-        if (stat(host_path, &_sd) == 0 && (_sd.st_mode & S_IFMT) == S_IFDIR) {
+        IF2_STAT_T _sd;
+        if (IF2_STAT(host_path, &_sd) == 0 && (_sd.st_mode & S_IFMT) == S_IFDIR) {
             fprintf(stderr, "[sys_fs] open -> EISDIR (directory): %s\n", host_path);
             return (int64_t)(int32_t)CELL_EISDIR;
         }
     }
 
     if (!fp) {
-        { struct stat _s2; int _ex = (stat(host_path,&_s2)==0);
+        { IF2_STAT_T _s2; int _ex = (IF2_STAT(host_path,&_s2)==0);
           fprintf(stderr, "[sys_fs] open FAILED: %s (errno=%d %s, exists=%d, size=%lld) guest='%s' flags=0x%X\n",
                   host_path, errno, strerror(errno), _ex, _ex?(long long)_s2.st_size:-1LL,
                   ps3_path, (unsigned)flags); }
@@ -531,7 +566,7 @@ int64_t sys_fs_read(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EBADF;
 
     void* buf = vm_to_host(buf_addr);
-    long pos_before = ftell(f->fp);
+    const int64_t pos_before = if2_host_tell64(f->fp);
     /* The VM commits pages on first user-mode touch; a read the CRT hands to
      * the kernel (anything past its 4 KB buffer) into a still-reserved page
      * fails instead, and fread comes back short. GH3's Bink reader saw that
@@ -553,8 +588,8 @@ int64_t sys_fs_read(ppu_context* ctx)
                       s_ft = e ? (atoi(e) > 0 ? atoi(e) : 200) : 0; }
       if (s_ft) { static unsigned long fn;
           if ((++fn % (unsigned long)s_ft) == 0)
-              fprintf(stderr, "[fs] n=%lu fd=%d off=%ld size=%llu -> %llu\n",
-                      fn, fd, pos_before, (unsigned long long)size,
+              fprintf(stderr, "[fs] n=%lu fd=%d off=%lld size=%llu -> %llu\n",
+                      fn, fd, (long long)pos_before, (unsigned long long)size,
                       (unsigned long long)nread); } }
 
     if (nread_addr != 0) {
@@ -566,9 +601,9 @@ int64_t sys_fs_read(ppu_context* ctx)
     { extern char* getenv(const char*);
       if (getenv("FLOW_FSDBG")) {
         const unsigned char* b = (const unsigned char*)buf;
-        fprintf(stderr, "[FSDBG] read fd=%d '%s' pos=%ld want=%llu got=%zu"
+        fprintf(stderr, "[FSDBG] read fd=%d '%s' pos=%lld want=%llu got=%zu"
                         " head=%02X%02X%02X%02X lr=0x%08X\n",
-                fd, f->path, pos_before, (unsigned long long)size, nread,
+                fd, f->path, (long long)pos_before, (unsigned long long)size, nread,
                 nread > 0 ? b[0] : 0, nread > 1 ? b[1] : 0,
                 nread > 2 ? b[2] : 0, nread > 3 ? b[3] : 0,
                 (uint32_t)ctx->lr);
@@ -683,13 +718,11 @@ int64_t sys_fs_lseek(ppu_context* ctx)
         default: return (int64_t)(int32_t)CELL_EINVAL;
     }
 
-#ifdef _WIN32
-    _fseeki64(f->fp, offset, origin);
-    int64_t pos = _ftelli64(f->fp);
-#else
-    fseeko(f->fp, (off_t)offset, origin);
-    int64_t pos = (int64_t)ftello(f->fp);
-#endif
+    if (if2_host_seek64(f->fp, offset, origin) != 0)
+        return (int64_t)(int32_t)CELL_EIO;
+    const int64_t pos = if2_host_tell64(f->fp);
+    if (pos < 0)
+        return (int64_t)(int32_t)CELL_EIO;
 
     if (pos_addr != 0) {
         write_be64(pos_addr, (uint64_t)pos);
@@ -701,7 +734,7 @@ int64_t sys_fs_lseek(ppu_context* ctx)
 /* ---------------------------------------------------------------------------
  * Helper: fill CellFsStat from host stat
  * -----------------------------------------------------------------------*/
-static void fill_cell_stat(uint32_t stat_addr, struct stat* st)
+static void fill_cell_stat(uint32_t stat_addr, IF2_STAT_T* st)
 {
     uint32_t mode = CELL_FS_S_IRUSR | CELL_FS_S_IRGRP | CELL_FS_S_IROTH;
     if (S_ISDIR(st->st_mode)) {
@@ -709,7 +742,7 @@ static void fill_cell_stat(uint32_t stat_addr, struct stat* st)
     } else {
         mode |= CELL_FS_S_IFREG;
     }
-#ifndef _WIN32
+#if !defined(_WIN32) || defined(PS3RECOMP_UWP)
     if (st->st_mode & S_IWUSR) mode |= CELL_FS_S_IWUSR;
     if (st->st_mode & S_IXUSR) mode |= CELL_FS_S_IXUSR;
 #else
@@ -748,12 +781,13 @@ int64_t sys_fs_stat(ppu_context* ctx)
     const char* ps3_path = (const char*)vm_to_host(path_addr);
     char host_path[1024];
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+    if (!host_path[0]) return (int64_t)(int32_t)CELL_ENOENT;
 
-    struct stat st;
-#ifdef _WIN32
+    IF2_STAT_T st;
+#if SYS_FS_DESKTOP_WIN32
     if (_stat64(host_path, (struct _stat64*)&st) != 0)
 #else
-    if (stat(host_path, &st) != 0)
+    if (IF2_STAT(host_path, &st) != 0)
 #endif
     {
         return (int64_t)(int32_t)CELL_ENOENT;
@@ -782,13 +816,13 @@ int64_t sys_fs_fstat(ppu_context* ctx)
     if (!f->active || !f->fp)
         return (int64_t)(int32_t)CELL_EBADF;
 
-    struct stat st;
-#ifdef _WIN32
+    IF2_STAT_T st;
+#if SYS_FS_DESKTOP_WIN32
     int fno = _fileno(f->fp);
     if (_fstat64(fno, (struct _stat64*)&st) != 0)
 #else
     int fno = fileno(f->fp);
-    if (fstat(fno, &st) != 0)
+    if (IF2_FSTAT(fno, &st) != 0)
 #endif
     {
         return (int64_t)(int32_t)CELL_EBADF;
@@ -815,6 +849,7 @@ int64_t sys_fs_opendir(ppu_context* ctx)
     const char* ps3_path = (const char*)vm_to_host(path_addr);
     char host_path[1024];
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+    if (!host_path[0]) return (int64_t)(int32_t)CELL_ENOENT;
 
     int slot = -1;
     for (int i = 0; i < SYS_FS_DIR_MAX; i++) {
@@ -826,7 +861,7 @@ int64_t sys_fs_opendir(ppu_context* ctx)
     sys_fs_dir_info* d = &g_sys_fs_dirs[slot];
     memset(d, 0, sizeof(*d));
 
-#ifdef _WIN32
+#if SYS_FS_DESKTOP_WIN32
     char search_path[1024];
     snprintf(search_path, sizeof(search_path), "%s\\*", host_path);
     d->find_handle = FindFirstFileA(search_path, &d->find_data);
@@ -875,7 +910,7 @@ int64_t sys_fs_readdir(ppu_context* ctx)
     const char* name = NULL;
     int is_dir = 0;
 
-#ifdef _WIN32
+#if SYS_FS_DESKTOP_WIN32
     if (d->first_read) {
         d->first_read = 0;
         name = d->find_data.cFileName;
@@ -935,7 +970,7 @@ int64_t sys_fs_closedir(ppu_context* ctx)
     if (!d->active)
         return (int64_t)(int32_t)CELL_EBADF;
 
-#ifdef _WIN32
+#if SYS_FS_DESKTOP_WIN32
     if (d->find_handle != INVALID_HANDLE_VALUE)
         FindClose(d->find_handle);
 #else
@@ -963,8 +998,9 @@ int64_t sys_fs_mkdir(ppu_context* ctx)
     const char* ps3_path = (const char*)vm_to_host(path_addr);
     char host_path[1024];
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+    if (!host_path[0]) return (int64_t)(int32_t)CELL_ENOENT;
 
-#ifdef _WIN32
+#if SYS_FS_DESKTOP_WIN32
     int rc = _mkdir(host_path);
 #else
     int rc = mkdir(host_path, 0755);
@@ -972,11 +1008,11 @@ int64_t sys_fs_mkdir(ppu_context* ctx)
 
     if (rc != 0) {
         /* Check if it already exists */
-        struct stat st;
-#ifdef _WIN32
+        IF2_STAT_T st;
+#if SYS_FS_DESKTOP_WIN32
         if (_stat64(host_path, (struct _stat64*)&st) == 0 && S_ISDIR(st.st_mode))
 #else
-        if (stat(host_path, &st) == 0 && S_ISDIR(st.st_mode))
+        if (IF2_STAT(host_path, &st) == 0 && S_ISDIR(st.st_mode))
 #endif
             return (int64_t)(int32_t)CELL_EEXIST;
         return (int64_t)(int32_t)CELL_ENOENT;
@@ -1005,6 +1041,7 @@ int64_t sys_fs_rename(ppu_context* ctx)
     char old_host[1024], new_host[1024];
     sys_fs_translate_path(old_ps3, old_host, sizeof(old_host));
     sys_fs_translate_path(new_ps3, new_host, sizeof(new_host));
+    if (!old_host[0] || !new_host[0]) return (int64_t)(int32_t)CELL_ENOENT;
 
     if (rename(old_host, new_host) != 0)
         return (int64_t)(int32_t)CELL_ENOENT;
@@ -1027,8 +1064,9 @@ int64_t sys_fs_unlink(ppu_context* ctx)
     const char* ps3_path = (const char*)vm_to_host(path_addr);
     char host_path[1024];
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+    if (!host_path[0]) return (int64_t)(int32_t)CELL_ENOENT;
 
-#ifdef _WIN32
+#if SYS_FS_DESKTOP_WIN32
     if (_unlink(host_path) != 0)
 #else
     if (unlink(host_path) != 0)
@@ -1053,8 +1091,9 @@ int64_t sys_fs_rmdir(ppu_context* ctx)
     const char* ps3_path = (const char*)vm_to_host(path_addr);
     char host_path[1024];
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
+    if (!host_path[0]) return (int64_t)(int32_t)CELL_ENOENT;
 
-#ifdef _WIN32
+#if SYS_FS_DESKTOP_WIN32
     if (_rmdir(host_path) != 0)
 #else
     if (rmdir(host_path) != 0)
@@ -1085,13 +1124,17 @@ int64_t sys_fs_ftruncate(ppu_context* ctx)
 
     fflush(f->fp);
 
-#ifdef _WIN32
+#if defined(PS3RECOMP_UWP)
+    int fno = fileno(f->fp);
+    if (size > (uint64_t)INT64_MAX || uwp_ftruncate(fno, (int64_t)size) != 0)
+        return (int64_t)(int32_t)CELL_EINVAL;
+#elif SYS_FS_DESKTOP_WIN32
     int fno = _fileno(f->fp);
-    if (_chsize_s(fno, (long long)size) != 0)
+    if (size > (uint64_t)INT64_MAX || _chsize_s(fno, (long long)size) != 0)
         return (int64_t)(int32_t)CELL_EINVAL;
 #else
     int fno = fileno(f->fp);
-    if (ftruncate(fno, (off_t)size) != 0)
+    if (if2_host_ftruncate64(fno, size) != 0)
         return (int64_t)(int32_t)CELL_EINVAL;
 #endif
 
@@ -1233,6 +1276,7 @@ static int sys_fs_ss_translate(const char* path, char* host, size_t cap)
 {
     char h[1024];
     sys_fs_translate_path(path, h, sizeof h);
+    if (!h[0]) return -1;
     snprintf(host, cap, "%s", h);
     return 0;
 }
@@ -1247,7 +1291,7 @@ static void sys_fs_ss_teardown(void)
     for (int i = 0; i < SYS_FS_DIR_MAX; i++) {
         sys_fs_dir_info* d = &g_sys_fs_dirs[i];
         if (!d->active) continue;
-#ifdef _WIN32
+#if SYS_FS_DESKTOP_WIN32
         if (d->find_handle && d->find_handle != INVALID_HANDLE_VALUE) FindClose(d->find_handle);
 #else
         if (d->dp) closedir(d->dp);
@@ -1280,7 +1324,7 @@ static int sys_fs_ss_put(const fsfd_put* p, FILE* fp, char* why, size_t n)
     sys_fs_dir_info* d = &g_sys_fs_dirs[slot];
     if (d->active) { snprintf(why, n, "dir fd %d is taken", p->fd); return -1; }
     memset(d, 0, sizeof *d);
-#ifdef _WIN32
+#if SYS_FS_DESKTOP_WIN32
     char search_path[1024];
     snprintf(search_path, sizeof(search_path), "%s\\*", p->host);
     d->find_handle = FindFirstFileA(search_path, &d->find_data);
@@ -1360,12 +1404,10 @@ static int fsfd_tell(FILE* fp, uint64_t* pos)
 {
     *pos = 0;
     if (!fp) return -1;
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(PS3RECOMP_UWP)
     const __int64 p = _ftelli64_nolock(fp);         /* no stream lock (see above) */
-#elif defined(_WIN32)
-    const __int64 p = _ftelli64(fp);
 #else
-    const off_t p = ftello(fp);                     /* takes the stream lock: free, as above */
+    const int64_t p = if2_host_tell64(fp);
 #endif
     if (p < 0) return -1;
     *pos = (uint64_t)p;
@@ -1378,7 +1420,7 @@ static void fsfd_file_stat(FILE* fp, int tmp, uint64_t* size, uint64_t* mtime)
 {
     *size = *mtime = 0;
     if (!fp) return;
-#ifdef _WIN32
+#if SYS_FS_DESKTOP_WIN32
     HANDLE h = (HANDLE)_get_osfhandle(_fileno(fp));
     if (h == INVALID_HANDLE_VALUE) return;
     LARGE_INTEGER sz;
@@ -1389,8 +1431,8 @@ static void fsfd_file_stat(FILE* fp, int tmp, uint64_t* size, uint64_t* mtime)
         *mtime = t > 116444736000000000ull ? (t - 116444736000000000ull) / 10000000ull : 0;
     }
 #else
-    struct stat st;
-    if (fstat(fileno(fp), &st) == 0) {
+    IF2_STAT_T st;
+    if (IF2_FSTAT(fileno(fp), &st) == 0) {
         *size = (uint64_t)st.st_size;
         if (!tmp) *mtime = (uint64_t)st.st_mtime;
     }
@@ -1568,8 +1610,8 @@ static int fsfd_edat_cached(const char* host, char* cache, size_t cap)
     const char* off = getenv("PS3_EDAT");
     if ((off && off[0] == '0') || !edat_is_npd(host)) return 0;
     if ((size_t)snprintf(cache, cap, "%s.dec", host) >= cap) return 0;
-    struct stat ss, ds;
-    return stat(host, &ss) == 0 && stat(cache, &ds) == 0 && ds.st_mtime >= ss.st_mtime;
+    IF2_STAT_T ss, ds;
+    return IF2_STAT(host, &ss) == 0 && IF2_STAT(cache, &ds) == 0 && ds.st_mtime >= ss.st_mtime;
 }
 
 /* A record's host path now: its table's translator, then -- a file of a
@@ -1593,11 +1635,7 @@ static int fsfd_host(ss_reader* r, const fsfd_part* p, const fsfd_put* q, const 
 static int fsfd_seek(FILE* fp, uint64_t pos)
 {
     if (pos > (uint64_t)INT64_MAX) return -1;
-#ifdef _WIN32
-    return _fseeki64(fp, (__int64)pos, SEEK_SET);
-#else
-    return fseeko(fp, (off_t)pos, SEEK_SET);
-#endif
+    return if2_host_seek64(fp, (int64_t)pos, SEEK_SET);
 }
 
 /* A record's file opened read-only at q->host and found to be the one that
@@ -1641,7 +1679,7 @@ static FILE* fsfd_open_file(ss_reader* r, const fsfd_part* p, const fsfd_put* q,
 static long fsfd_dir_len(const char* host, uint32_t upto)
 {
     long k = 0;
-#ifdef _WIN32
+#if SYS_FS_DESKTOP_WIN32
     char pat[FSFD_HOST_MAX + 4];
     size_t n = strlen(host);
     while (n && (host[n - 1] == '/' || host[n - 1] == '\\')) n--;

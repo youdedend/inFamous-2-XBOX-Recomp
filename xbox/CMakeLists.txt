@@ -1,7 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
 
 # This file can be consumed by the root IF2_UWP_DRYRUN option or configured
-# directly.  It never adds ps3recomp, generated/ppu, or src/ to the target.
+# directly.  The public target is the shell plus an empty ABI table only.  It
+# never adds the runtime, generated/ppu, or src/ game sources; a future private
+# full-lift target must select those sources and headers explicitly.
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     project(if2_uwp_dryrun VERSION 0.1.0 LANGUAGES C CXX)
 endif()
@@ -9,6 +11,8 @@ if(NOT WIN32)
     message(FATAL_ERROR "The IF2 UWP shell requires Windows and the Windows SDK")
 endif()
 
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -102,19 +106,28 @@ add_custom_command(
 add_custom_target(if2_cppwinrt_headers
     DEPENDS "${_if2_cppwinrt_out}/winrt/Windows.ApplicationModel.Core.h")
 
+# Public dry-run source set.  ppu_recomp_stub.c supplies only an empty function
+# table; it does not provide a PS3 executor or any title-specific hook.
 add_executable(InFamous2Recomp WIN32
     XboxShell.cpp
     if2_graphics.cpp
     dryrun_guest.cpp
-    ui/ui_d3d12.cpp)
+    ui/ui_d3d12.cpp
+    uwp_fs.c
+    boot_log.c
+    ppu_recomp_stub.c)
 add_dependencies(InFamous2Recomp if2_cppwinrt_headers)
 target_include_directories(InFamous2Recomp PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/uwp_include"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ps3recomp/include"
     "${_if2_cppwinrt_out}"
     "${_if2_sdk_root}/Include/${_if2_sdk_version}/cppwinrt"
     "${_if2_sdk_root}/Include/${_if2_sdk_version}/winrt")
 target_compile_definitions(InFamous2Recomp PRIVATE
-    UNICODE _UNICODE IF2_UWP_DRYRUN=1 _CRT_SECURE_NO_WARNINGS _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
+    PS3RECOMP_UWP UNICODE _UNICODE IF2_UWP_DRYRUN=1
+    _CRT_SECURE_NO_WARNINGS _CRT_SECURE_NO_DEPRECATE
+    _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
 target_compile_options(InFamous2Recomp PRIVATE /W4 /EHsc /permissive-)
 target_link_directories(InFamous2Recomp BEFORE PRIVATE "${IF2_VC_STORE_LIBDIR}")
 target_link_libraries(InFamous2Recomp PRIVATE

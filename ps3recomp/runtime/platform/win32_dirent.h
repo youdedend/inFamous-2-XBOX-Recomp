@@ -12,13 +12,20 @@
  *
  * Scope is deliberately the four names ppu_fs.cpp actually uses, with d_name
  * as the only dirent field: no d_type, no rewinddir/seekdir/telldir, no
- * wide-character variant. FindFirstFileA reports "." and ".." exactly as
- * readdir does, so the caller's skip logic needs no special case.
+ * wide-character variant.  Native Win32 searches do not guarantee "." and
+ * ".." ordering; callers that require POSIX dot entries must handle them
+ * explicitly.  The UWP shim synthesizes those entries deterministically.
  */
 #ifndef PS3RECOMP_WIN32_DIRENT_H
 #define PS3RECOMP_WIN32_DIRENT_H
 
-#ifndef _WIN32
+#if defined(_WIN32) && defined(PS3RECOMP_UWP)
+
+/* The UWP implementation uses FindFirstFileExFromAppW.  The desktop inline
+ * implementation below must not shadow it with FindFirstFileA. */
+#include "uwp_include/dirent.h"
+
+#elif !defined(_WIN32)
 
 #include <dirent.h>
 

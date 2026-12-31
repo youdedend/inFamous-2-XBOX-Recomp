@@ -5,14 +5,28 @@
  * to host filesystem paths and performs real I/O.
  */
 
+#if !defined(_WIN32)
+/* Keep the POSIX 64-bit stream interface visible in strict C builds. */
+#ifndef _POSIX_C_SOURCE
+#  define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "cellFs.h"
-#include "../../runtime/platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
+#if !defined(PS3RECOMP_UWP)
+#include "../../runtime/platform/win32_backtrace.h"   /* desktop/POSIX diagnostics */
+#endif
 #include "ps3emu/endian.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <errno.h>
+#include "../../runtime/platform/if2_host_stat.h"
+
+#ifdef PS3RECOMP_UWP
+#  include "uwp_vfs_paths.h"
+#endif
 #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host */
 #include "../../runtime/savestate/ss_core.h"   /* save states: no snapshot with a file open for writing */
 #include "../../runtime/syscalls/fsfd_ss.inc"  /* save states: FSFD, this table's part */
@@ -31,7 +45,7 @@
 #  undef st_ctime
 #endif
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 #  include <windows.h>
 #  include <io.h>
 #  include <direct.h>
@@ -39,6 +53,14 @@
 #  define HOST_STAT       _stat64
 #  define HOST_STAT_T     struct __stat64
 #  define HOST_FSTAT      _fstat64
+#elif defined(PS3RECOMP_UWP)
+#  include <unistd.h>
+#  include <dirent.h>
+#  include <sys/types.h>
+#  define HOST_MKDIR(p)   uwp_mkdir((p), 0755)
+#  define HOST_STAT       IF2_STAT
+#  define HOST_STAT_T     IF2_STAT_T
+#  define HOST_FSTAT      IF2_FSTAT
 #else
 #  include <unistd.h>
 #  include <dirent.h>
@@ -71,11 +93,49 @@ static void init_default_mappings(void)
         return;
     s_initialized = 1;
 
+#ifdef PS3RECOMP_UWP
+    /* Keep the three filesystem layers on the same explicit roots.  A missing
+     * root is not replaced with a package-relative directory: that could read
+     * a disc from, or write saves to, an unintended location. */
+    const char* disc = getenv("PS3_VFS_ROOT");
+    const char* hdd0 = getenv("PS3_HDD0_ROOT");
+    const char* hdd1 = getenv("PS3_HDD1_ROOT");
+    const char* local = getenv("IF2_LOCAL_STATE_ROOT");
+    const char* flash = getenv("PS3_DEV_FLASH");
+    const char* usb = getenv("PS3_USB_ROOT");
+    char root[CELL_FS_MAX_FS_PATH_LENGTH];
+
+    if (disc && *disc && if2_uwp_host_root_ok(disc)) {
+        cellfs_add_path_mapping("/dev_bdvd/", disc);
+        cellfs_add_path_mapping("/app_home/", disc);
+    }
+    if (hdd0 && *hdd0 && if2_uwp_host_root_ok(hdd0)) {
+        cellfs_add_path_mapping("/dev_hdd0/", hdd0);
+    } else if (local && *local &&
+               if2_uwp_map_durable(local, "hdd0", root, sizeof root) == 0) {
+        cellfs_add_path_mapping("/dev_hdd0/", root);
+    }
+    if (hdd1 && *hdd1 && if2_uwp_host_root_ok(hdd1)) {
+        cellfs_add_path_mapping("/dev_hdd1/", hdd1);
+    } else if (local && *local &&
+               if2_uwp_map_durable(local, "hdd1", root, sizeof root) == 0) {
+        cellfs_add_path_mapping("/dev_hdd1/", root);
+    }
+    if (flash && *flash && if2_uwp_host_root_ok(flash))
+        cellfs_add_path_mapping("/dev_flash/", flash);
+    if (usb && *usb && if2_uwp_host_root_ok(usb)) {
+        cellfs_add_path_mapping("/dev_usb000/", usb);
+        cellfs_add_path_mapping("/dev_usb/", usb);
+    }
+#else
     cellfs_add_path_mapping("/dev_hdd0/",  "gamedata/dev_hdd0/");
-    cellfs_add_path_mapping("/dev_bdvd/",  "gamedata/dev_bdvd/");
+    const char* disc_root = getenv("PS3_VFS_ROOT");
+    cellfs_add_path_mapping("/dev_bdvd/",
+                           disc_root && *disc_root ? disc_root : "gamedata/dev_bdvd/");
     cellfs_add_path_mapping("/dev_flash/", "gamedata/dev_flash/");
     cellfs_add_path_mapping("/app_home/",  "gamedata/app_home/");
     cellfs_add_path_mapping("/dev_usb000/","gamedata/dev_usb/");
+#endif
 }
 
 void cellfs_set_root_path(const char* root)
@@ -119,14 +179,22 @@ void cellfs_add_path_mapping(const char* ps3_prefix, const char* host_path)
     }
 }
 
-/* Translate a PS3 path to a host path. Returns 0 on success, -1 if no mapping found.
+static int host_path_is_absolute(const char* path)
+{
+    if (!path) return 0;
+    if (path[0] == '/' || path[0] == '\\') return 1;
+    return path[0] != '\0' && path[1] == ':' &&
+           (path[2] == '/' || path[2] == '\\');
+}
+
+/* Translate a PS3 path to a host path. Returns 0 on success, -1 on failure.
  * Also exposed publicly as cellfs_translate_path() for use by other modules. */
 static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
 {
-    init_default_mappings();
-
     if (!ps3_path || !host_buf || buf_size == 0)
         return -1;
+    host_buf[0] = '\0';
+    init_default_mappings();
 
     /* Find longest matching prefix */
     int best = -1;
@@ -140,12 +208,7 @@ static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
             best_len = plen;
             continue;
         }
-        /* Every mapping prefix ends in '/', so a bare device root never matched
-         * its own mapping: "/dev_hdd0" is not a prefix-match for "/dev_hdd0/".
-         * A title that stats the device to check it exists therefore got a
-         * failure and, in Tokyo Jungle's case, retried forever. Accept the
-         * prefix with its trailing slash removed, mapping to the directory
-         * itself. */
+        /* Accept a bare device root as well as its slash-terminated form. */
         if (plen > 1 && s_path_mappings[i].ps3_prefix[plen - 1] == '/' &&
             plen - 1 > best_len &&
             strncmp(ps3_path, s_path_mappings[i].ps3_prefix, plen - 1) == 0 &&
@@ -159,21 +222,33 @@ static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
         return -1;
 
     const char* remainder = ps3_path + best_len;
-    snprintf(host_buf, buf_size, "%s/%s%s", s_root_path,
-             s_path_mappings[best].host_path, remainder);
+    const char* mapped = s_path_mappings[best].host_path;
+    const size_t mapped_len = strlen(mapped);
+    const char* separator = *remainder && mapped_len &&
+        mapped[mapped_len - 1] != '/' && mapped[mapped_len - 1] != '\\' ? "/" : "";
+    /* The fallback can insert PS3_GAME, so format at full capacity and copy
+     * to the caller only after the final length is known. */
+    char translated[CELL_FS_MAX_FS_PATH_LENGTH];
+    const int length = host_path_is_absolute(mapped)
+        ? snprintf(translated, sizeof(translated), "%s%s%s", mapped, separator, remainder)
+        : snprintf(translated, sizeof(translated), "%s/%s%s%s", s_root_path,
+                   mapped, separator, remainder);
+    if (length < 0 || (size_t)length >= sizeof(translated))
+        return -1;
 
-    /* A mapped path with an empty remainder ends in a separator ("…/dev_hdd0/"),
-     * and stat() rejects that on Windows -- so the directory a game asks about
-     * reads as missing even when it is right there. Trim it. */
-    { size_t hl = strlen(host_buf);
-      while (hl > 1 && (host_buf[hl-1] == '/' ||
-                        host_buf[hl-1] == '\\')) {
-          host_buf[hl-1] = '\0'; hl--;
-      } }
+    /* A mapped path with an empty remainder ends in a separator.  Preserve a
+     * drive root while trimming other trailing separators. */
+    {
+        size_t hl = strlen(translated);
+        const size_t root_len = translated[0] != '\0' && translated[1] == ':' &&
+                                host_path_is_absolute(translated) ? 3 : 1;
+        while (hl > root_len && (translated[hl - 1] == '/' || translated[hl - 1] == '\\')) {
+            translated[--hl] = '\0';
+        }
+    }
 
-    /* Normalize slashes */
-    for (char* p = host_buf; *p; p++) {
-#ifdef _WIN32
+    for (char* p = translated; *p; p++) {
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
         if (*p == '/') *p = '\\';
 #else
         if (*p == '\\') *p = '/';
@@ -181,7 +256,11 @@ static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
     }
 
     extern void ps3_vfs_ps3game_fallback(char* path, size_t cap);
-    ps3_vfs_ps3game_fallback(host_buf, buf_size);
+    ps3_vfs_ps3game_fallback(translated, sizeof(translated));
+    const size_t final_size = strlen(translated) + 1;
+    if (final_size > buf_size)
+        return -1;
+    memcpy(host_buf, translated, final_size);
     return 0;
 }
 
@@ -241,7 +320,7 @@ static void fill_cellfs_stat(CellFsStat* sb, const HOST_STAT_T* hst)
 {
     memset(sb, 0, sizeof(CellFsStat));
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     if (hst->st_mode & _S_IFDIR)
         sb->st_mode = CELL_FS_S_IFDIR;
     else
@@ -274,7 +353,8 @@ static void fill_cellfs_stat(CellFsStat* sb, const HOST_STAT_T* hst)
 
     sb->st_uid   = 0;
     sb->st_gid   = 0;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(PS3RECOMP_UWP)
+    /* UWP's uwp_stat result uses scalar 64-bit timestamps. */
     sb->st_atime = (s64)hst->st_atime;
     sb->st_mtime = (s64)hst->st_mtime;
     sb->st_ctime = (s64)hst->st_ctime;
@@ -314,7 +394,7 @@ typedef struct {
     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
     char path[CELL_FS_MAX_FS_PATH_LENGTH];          /* guest path (FSFD) */
     u32  consumed;                                  /* entries the guest was given (FSFD: a load skips them) */
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     HANDLE           find_handle;
     WIN32_FIND_DATAA find_data;
     int              first_read;
@@ -390,7 +470,7 @@ static void cellfs_ss_teardown(void)
     for (int i = 0; i < MAX_OPEN_DIRS; i++) {
         FsDirSlot* d = &s_dirs[i];
         if (!d->in_use) continue;
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
         if (d->find_handle && d->find_handle != INVALID_HANDLE_VALUE) FindClose(d->find_handle);
 #else
         if (d->host_dir) closedir(d->host_dir);
@@ -417,7 +497,7 @@ static int cellfs_ss_put(const fsfd_put* p, FILE* fp, char* why, size_t n)
     memset(d, 0, sizeof *d);
     strncpy(d->host_path, p->host, CELL_FS_MAX_FS_PATH_LENGTH - 1);
     strncpy(d->path, p->path, CELL_FS_MAX_FS_PATH_LENGTH - 1);
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     {
         char search_path[CELL_FS_MAX_FS_PATH_LENGTH];
         snprintf(search_path, sizeof(search_path), "%s\\*", d->host_path);
@@ -541,7 +621,9 @@ static void ensure_parent_dirs(const char* path)
 s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 size)
 {
     printf("[cellFs] Open(path='%s', flags=0x%X)\n", gpath(path) ? gpath(path) : "<null>", flags);
+#if !defined(PS3RECOMP_UWP)
     { extern char* getenv(const char*); static int _bt=-1; if(_bt<0){ const char* e=getenv("PS3_FSLOG_BT"); _bt=(e&&*e&&*e!='0')?1:0; } if(_bt){ extern unsigned int ppu_prof_resolve_host(void*); void* fr[24]; unsigned short n=RtlCaptureStackBackTrace(0,24,fr,0); char ln[600]; int p=snprintf(ln,sizeof ln,"[FSBT]"); unsigned int prev=0; for(unsigned short i=0;i<n;i++){ unsigned int g=ppu_prof_resolve_host(fr[i]); if(g&&g!=prev){ prev=g; p+=snprintf(ln+p,sizeof(ln)-p," %08X",g); } } fprintf(stderr,"%s%c",ln,10); } }
+#endif
 
     if (!path || !fd)
         return CELL_EFAULT;
@@ -690,17 +772,18 @@ s32 cellFsLseek(CellFsFd fd, s64 offset, s32 whence, u64* pos)
         return CELL_FS_ERROR_EBADF;
 
     if (s_files[fd].host_fp) {
-        int host_whence = SEEK_SET;
-        if (whence == CELL_FS_SEEK_CUR) host_whence = SEEK_CUR;
-        if (whence == CELL_FS_SEEK_END) host_whence = SEEK_END;
+        int host_whence;
+        switch (whence) {
+        case CELL_FS_SEEK_SET: host_whence = SEEK_SET; break;
+        case CELL_FS_SEEK_CUR: host_whence = SEEK_CUR; break;
+        case CELL_FS_SEEK_END: host_whence = SEEK_END; break;
+        default: return (s32)CELL_EINVAL;
+        }
 
-#ifdef _MSC_VER
-        _fseeki64(s_files[fd].host_fp, offset, host_whence);
-        s64 cur = _ftelli64(s_files[fd].host_fp);
-#else
-        fseeko(s_files[fd].host_fp, (off_t)offset, host_whence);
-        s64 cur = (s64)ftello(s_files[fd].host_fp);
-#endif
+        if (if2_host_seek64(s_files[fd].host_fp, (int64_t)offset, host_whence) != 0)
+            return (s32)CELL_EIO;
+        const s64 cur = (s64)if2_host_tell64(s_files[fd].host_fp);
+        if (cur < 0) return (s32)CELL_EIO;
         if (pos)
             *(u64*)gptr(pos) = ps3_bswap64((u64)cur);
     } else {
@@ -726,7 +809,7 @@ s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
     if (!sbh) return CELL_EFAULT;
 
     if (s_files[fd].host_fp) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
         int file_no = _fileno(s_files[fd].host_fp);
         HOST_STAT_T hst;
         if (HOST_FSTAT(file_no, &hst) == 0) {
@@ -795,7 +878,8 @@ s32 cellFsTruncate(const char* path, u64 size)
     if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
         return (s32)CELL_ENOENT;
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
+    if (size > (u64)INT64_MAX) return (s32)CELL_EINVAL;
     HANDLE hFile = CreateFileA(host_path, GENERIC_WRITE, 0, NULL,
                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile == INVALID_HANDLE_VALUE)
@@ -803,11 +887,16 @@ s32 cellFsTruncate(const char* path, u64 size)
 
     LARGE_INTEGER li;
     li.QuadPart = (LONGLONG)size;
-    SetFilePointerEx(hFile, li, NULL, FILE_BEGIN);
-    SetEndOfFile(hFile);
+    if (!SetFilePointerEx(hFile, li, NULL, FILE_BEGIN) || !SetEndOfFile(hFile)) {
+        CloseHandle(hFile);
+        return (s32)CELL_EIO;
+    }
     CloseHandle(hFile);
+#elif defined(PS3RECOMP_UWP)
+    if (size > (u64)INT64_MAX || uwp_truncate(host_path, (int64_t)size) != 0)
+        return (s32)CELL_ENOENT;
 #else
-    if (truncate(host_path, (off_t)size) != 0)
+    if (if2_host_truncate64(host_path, size) != 0)
         return (s32)CELL_ENOENT;
 #endif
 
@@ -824,12 +913,18 @@ s32 cellFsFtruncate(CellFsFd fd, u64 size)
 
     if (s_files[fd].host_fp) {
         fflush(s_files[fd].host_fp);
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
         int file_no = _fileno(s_files[fd].host_fp);
-        _chsize_s(file_no, (long long)size);
+        if (size > (u64)INT64_MAX || _chsize_s(file_no, (long long)size) != 0)
+            return (s32)CELL_EIO;
+#elif defined(PS3RECOMP_UWP)
+        int file_no = fileno(s_files[fd].host_fp);
+        if (size > (u64)INT64_MAX || uwp_ftruncate(file_no, (int64_t)size) != 0)
+            return (s32)CELL_EIO;
 #else
         int file_no = fileno(s_files[fd].host_fp);
-        ftruncate(file_no, (off_t)size);
+        if (if2_host_ftruncate64(file_no, size) != 0)
+            return (s32)CELL_EIO;
 #endif
     }
 
@@ -863,7 +958,7 @@ s32 cellFsGetFreeSize(const char* path, u32* block_size, u64* free_block_count)
     /* Report ~1GB free by default */
     u64 free_blocks = (u64)(1024ULL * 1024 * 1024 / 4096);
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     {
         char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
         if (translate_path(gpath(path), host_path, sizeof(host_path)) == 0) {
@@ -871,6 +966,15 @@ s32 cellFsGetFreeSize(const char* path, u32* block_size, u64* free_block_count)
             if (GetDiskFreeSpaceExA(host_path, &free_bytes, NULL, NULL)) {
                 free_blocks = (u64)(free_bytes.QuadPart / 4096);
             }
+        }
+    }
+#elif defined(PS3RECOMP_UWP)
+    {
+        char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
+        if (translate_path(gpath(path), host_path, sizeof(host_path)) == 0) {
+            uint64_t free_bytes = 0;
+            if (uwp_disk_free_bytes(host_path, &free_bytes) == 0)
+                free_blocks = (u64)(free_bytes / 4096);
         }
     }
 #endif
@@ -916,7 +1020,7 @@ s32 cellFsOpendir(const char* path, CellFsDir* fd)
     s_dirs[slot].host_path[CELL_FS_MAX_FS_PATH_LENGTH - 1] = '\0';
     strncpy(s_dirs[slot].path, gpath(path), CELL_FS_MAX_FS_PATH_LENGTH - 1);   /* (alloc_dir zeroed the slot) */
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     {
         char search_path[CELL_FS_MAX_FS_PATH_LENGTH];
         snprintf(search_path, sizeof(search_path), "%s\\*", host_path);
@@ -956,7 +1060,7 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
     CellFsDirent* ent = (CellFsDirent*)gptr(entry);
     if (!ent) return CELL_EFAULT;
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     if (s_dirs[fd].done) {
         *(u64*)gptr(nread) = 0;
         return CELL_OK;
@@ -1015,7 +1119,7 @@ s32 cellFsClosedir(CellFsDir fd)
     if (fd < 0 || fd >= MAX_OPEN_DIRS || !s_dirs[fd].in_use)
         return CELL_FS_ERROR_EBADF;
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     if (s_dirs[fd].find_handle != INVALID_HANDLE_VALUE) {
         FindClose(s_dirs[fd].find_handle);
         s_dirs[fd].find_handle = INVALID_HANDLE_VALUE;

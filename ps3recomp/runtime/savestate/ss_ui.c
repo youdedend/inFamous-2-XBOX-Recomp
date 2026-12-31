@@ -16,7 +16,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifndef _WIN32
+#  include <strings.h>
+#  define _stricmp strcasecmp
+#endif
 #include <sys/stat.h>
+#include "../platform/if2_host_stat.h"
 #ifdef _WIN32
 #  include <windows.h>
 #  define SS_UI_SEP '\\'
@@ -37,6 +42,33 @@ static ss_ui_notice_fn s_sink;
 static void*           s_sink_user;
 static ss_ui_avail_fn  s_avail;
 static void*           s_avail_user;
+
+/* Resolve a configuration path without using the desktop full-path API in
+ * AppContainer.  UWP gets the process directory through uwp_getcwd and keeps
+ * the same absolute-path result as the desktop branch. */
+static void ss_ui_absolute_path(const char* path, char* out, size_t cap)
+{
+    if (!out || !cap) return;
+    if (!path || !*path) { out[0] = 0; return; }
+#if defined(PS3RECOMP_UWP)
+    char cwd[1024];
+    const int absolute = path[0] == '\\' || path[0] == '/' ||
+        (path[0] && path[1] == ':' && (path[2] == '\\' || path[2] == '/'));
+    if (!absolute && uwp_getcwd(cwd, sizeof cwd)) {
+        const size_t n = strlen(cwd);
+        const char* sep = n && (cwd[n - 1] == '\\' || cwd[n - 1] == '/') ? "" : "\\";
+        snprintf(out, cap, "%s%s%s", cwd, sep, path);
+    } else {
+        snprintf(out, cap, "%s", path);
+    }
+#elif defined(_WIN32)
+    if (!GetFullPathNameA(path, (DWORD)cap, out, NULL)) snprintf(out, cap, "%s", path);
+#else
+    char cwd[PATH_MAX];
+    if (path[0] != '/' && getcwd(cwd, sizeof cwd)) snprintf(out, cap, "%s/%s", cwd, path);
+    else snprintf(out, cap, "%s", path);
+#endif
+}
 
 /* ---------------------------------------------------------------------------
  * savestates.ini
@@ -101,11 +133,7 @@ static int cfg_read_file(const char* path)
     buf[n] = 0;
     ss_ui_cfg_parse(buf, 0);
     free(buf);
-#ifdef _WIN32
-    if (!GetFullPathNameA(path, (DWORD)sizeof s_cfg_file, s_cfg_file, NULL)) snprintf(s_cfg_file, sizeof s_cfg_file, "%s", path);
-#else
-    snprintf(s_cfg_file, sizeof s_cfg_file, "%s", path);
-#endif
+    ss_ui_absolute_path(path, s_cfg_file, sizeof s_cfg_file);
     return 1;
 }
 
@@ -119,7 +147,7 @@ static void cfg_load(void)
     const char* e = getenv("SAVESTATES_CONFIG");
     int found = e && *e ? cfg_read_file(e) : 0;
     if (!found) found = cfg_read_file("savestates.ini");
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     if (!found) found = cfg_read_file("config\\savestates.ini");
     char exe[MAX_PATH + 40];
     DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH);
@@ -136,6 +164,8 @@ static void cfg_load(void)
             found = cfg_read_file(exe);
         }
     }
+#elif defined(PS3RECOMP_UWP)
+    if (!found) found = cfg_read_file("config\\savestates.ini");
 #else
     if (!found) found = cfg_read_file("config/savestates.ini");
 #endif
@@ -211,14 +241,7 @@ static volatile long s_dir_state;           /* 0 unresolved, 1 resolving, 2 read
 /* s_dir = d made absolute, without a trailing separator (s_dir_state 1). */
 static void dir_resolve(const char* d)
 {
-#ifdef _WIN32
-    DWORD r = GetFullPathNameA(d, (DWORD)sizeof s_dir, s_dir, NULL);
-    if (!r || r >= sizeof s_dir) snprintf(s_dir, sizeof s_dir, "%s", d);
-#else
-    char cwd[PATH_MAX];
-    if (d[0] != '/' && getcwd(cwd, sizeof cwd)) snprintf(s_dir, sizeof s_dir, "%s/%s", cwd, d);
-    else snprintf(s_dir, sizeof s_dir, "%s", d);
-#endif
+    ss_ui_absolute_path(d, s_dir, sizeof s_dir);
     size_t n = strlen(s_dir);
     while (n > 1 && (s_dir[n - 1] == '\\' || s_dir[n - 1] == '/') && !(n == 3 && s_dir[1] == ':'))
         s_dir[--n] = 0;
@@ -251,12 +274,15 @@ void ss_ui_set_dir(const char* dir)
 
 static int is_dir(const char* p)
 {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     DWORD a = GetFileAttributesA(p);
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+#elif defined(PS3RECOMP_UWP)
+    IF2_STAT_T st;
+    return IF2_STAT(p, &st) == 0 && S_ISDIR(st.st_mode);
 #else
-    struct stat st;
-    return stat(p, &st) == 0 && S_ISDIR(st.st_mode);
+    IF2_STAT_T st;
+    return IF2_STAT(p, &st) == 0 && S_ISDIR(st.st_mode);
 #endif
 }
 
@@ -271,7 +297,7 @@ int ss_ui_ensure_dir(void)
         if (c != '\\' && c != '/' && c != 0) continue;
         p[i] = 0;
         if (!(i == 2 && p[1] == ':') && !is_dir(p)) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
             CreateDirectoryA(p, NULL);
 #else
             mkdir(p, 0777);
@@ -294,12 +320,12 @@ int ss_ui_slot_path(int slot, const char* ext, char* buf, unsigned n)
 
 static int file_time(const char* path, long long* t)
 {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     struct _stat64 st;
     if (_stat64(path, &st) != 0) return 0;
 #else
-    struct stat st;
-    if (stat(path, &st) != 0) return 0;
+    IF2_STAT_T st;
+    if (IF2_STAT(path, &st) != 0) return 0;
 #endif
     if (t) *t = (long long)st.st_mtime;
     return 1;
@@ -512,7 +538,7 @@ int ss_ui_write_meta(int slot, long long t, const char* note, const char* data_n
     if (ok && db[0]) ok = fprintf(f, "data = %s\n", db) > 0;
     ok = (fclose(f) == 0) && ok;
     if (!ok) { remove(tmp); return 0; }
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { DeleteFileA(tmp); return 0; }
 #else
     if (rename(tmp, path) != 0) { remove(tmp); return 0; }

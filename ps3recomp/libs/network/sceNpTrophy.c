@@ -20,13 +20,19 @@
 #include "ps3emu/endian.h"                   /* ps3_bswap64 -- guest is big-endian */
 #include "../guest_struct.h"   /* GUEST_EA, guest_struct_load/store */
 #include "../../runtime/savestate/ss_state.h"   /* field lists: this file's part of MISC */
+#include "../../runtime/platform/if2_host_stat.h"
 /* HLE args arrive as guest effective addresses; translate before deref. */
 #define GUEST_PTR(p, T) ((T)((p) ? (void*)(vm_base + (uint32_t)(uintptr_t)(p)) : (void*)0))
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 #include <direct.h>
 #include <io.h>
 #define mkdir_p(path) _mkdir(path)
+#define PATH_SEP '\\'
+#elif defined(PS3RECOMP_UWP)
+#include <sys/stat.h>
+#include <unistd.h>
+#define mkdir_p(path) uwp_mkdir((path), 0755)
 #define PATH_SEP '\\'
 #else
 #include <sys/stat.h>

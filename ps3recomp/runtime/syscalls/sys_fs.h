@@ -15,12 +15,22 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
   #define WIN32_LEAN_AND_MEAN
   #include <windows.h>
+  #define SYS_FS_DESKTOP_WIN32 1
+#elif defined(PS3RECOMP_UWP)
+  #if defined(_WIN32)
+    #include "uwp_include/dirent.h"
+  #else
+    #include <dirent.h>
+  #endif
+  #include <sys/stat.h>
+  #define SYS_FS_DESKTOP_WIN32 0
 #else
   #include <dirent.h>
   #include <sys/stat.h>
+  #define SYS_FS_DESKTOP_WIN32 0
 #endif
 
 #ifdef __cplusplus
@@ -70,10 +80,10 @@ extern "C" {
 #define CELL_FS_O_WRONLY   0x000001
 #define CELL_FS_O_RDWR     0x000002
 #define CELL_FS_O_ACCMODE  0x000003
-#define CELL_FS_O_CREAT    0x000100
-#define CELL_FS_O_TRUNC    0x000200
-#define CELL_FS_O_EXCL     0x000400
-#define CELL_FS_O_APPEND   0x002000
+#define CELL_FS_O_CREAT    000100
+#define CELL_FS_O_TRUNC    001000
+#define CELL_FS_O_EXCL     000200
+#define CELL_FS_O_APPEND   002000
 
 /* Seek modes */
 #define CELL_FS_SEEK_SET   0
@@ -93,7 +103,7 @@ typedef struct sys_fs_dir_info {
     int    active;
     char   path[512];
 
-#ifdef _WIN32
+#if SYS_FS_DESKTOP_WIN32
     HANDLE           find_handle;
     WIN32_FIND_DATAA find_data;
     int              first_read;

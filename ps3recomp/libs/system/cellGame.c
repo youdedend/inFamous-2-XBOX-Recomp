@@ -15,13 +15,23 @@
 #include <limits.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include "../../runtime/platform/if2_host_stat.h"
+#ifdef PS3RECOMP_UWP
+#  include "uwp_vfs_paths.h"
+#endif
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 #  include <windows.h>
 #  include <direct.h>
 #  define HOST_MKDIR(p) _mkdir(p)
 #  define HOST_STAT     _stat64
 #  define HOST_STAT_T   struct __stat64
+#elif defined(PS3RECOMP_UWP)
+#  include <unistd.h>
+#  include <sys/types.h>
+#  define HOST_MKDIR(p) uwp_mkdir((p), 0755)
+#  define HOST_STAT     IF2_STAT
+#  define HOST_STAT_T   IF2_STAT_T
 #else
 #  include <unistd.h>
 #  include <sys/types.h>
@@ -78,19 +88,39 @@ static const char* content_root(void)
 {
     if (!s_content_path_resolved) {
         s_content_path_resolved = 1;
+        int written = -1;
+#ifdef PS3RECOMP_UWP
+        If2UwpVfsRoots roots;
+        roots.disc = getenv("PS3_VFS_ROOT");
+        roots.hdd0 = getenv("PS3_HDD0_ROOT");
+        roots.hdd1 = getenv("PS3_HDD1_ROOT");
+        roots.local_state = getenv("IF2_LOCAL_STATE_ROOT");
+        roots.flash = getenv("PS3_DEV_FLASH");
+        roots.usb = getenv("PS3_USB_ROOT");
+        char mapped[CELL_GAME_HOST_PATH_MAX];
+        if (if2_uwp_vfs_map(&roots, "/dev_hdd0/game", mapped, sizeof mapped) == 0)
+            written = snprintf(s_content_path, sizeof s_content_path, "%s", mapped);
+#else
         const char* hdd0 = getenv("PS3_HDD0_ROOT");
+        const char* vfs = getenv("PS3_VFS_ROOT");
+        if (!vfs || !*vfs) vfs = ppu_vfs_root;
         if (hdd0 && *hdd0)
-            snprintf(s_content_path, sizeof s_content_path, "%s/game", hdd0);
-        else if (ppu_vfs_root && *ppu_vfs_root && strcmp(ppu_vfs_root, ".") != 0)
-            /* NB: <root>/game, not <root>/dev_hdd0/game. ppu_fs STRIPS the mount
-             * prefix -- guest /dev_hdd0/game/<id> resolves to <root>/game/<id>.
-             * Spelling the device out here just recreates the same split one
-             * directory over, with each side quietly making its own tree. */
-            snprintf(s_content_path, sizeof s_content_path, "%s/game", ppu_vfs_root);
-        for (char* q = s_content_path; *q; q++) if (*q == 0x5C) *q = 0x2F;
-        printf("[cellGame] content root (host /dev_hdd0/game): %s\n", s_content_path);
+            written = snprintf(s_content_path, sizeof s_content_path, "%s/game", hdd0);
+        else if (vfs && *vfs && strcmp(vfs, ".") != 0)
+            /* ppu_fs strips /dev_hdd0, so its game directory is <root>/game. */
+            written = snprintf(s_content_path, sizeof s_content_path, "%s/game", vfs);
+        else
+            written = snprintf(s_content_path, sizeof s_content_path,
+                               "%s", "./gamedata/dev_hdd0/game");
+#endif
+        if (written < 0 || (size_t)written >= sizeof s_content_path)
+            s_content_path[0] = '\0';
+        for (char* q = s_content_path; *q; q++)
+            if (*q == 0x5C) *q = 0x2F;
+        printf("[cellGame] content root (host /dev_hdd0/game): %s\n",
+               s_content_path[0] ? s_content_path : "<unresolved>");
     }
-    return s_content_path;
+    return s_content_path[0] ? s_content_path : NULL;
 }
 static char s_content_info_path[CELL_GAME_HOST_PATH_MAX] = "";
 static char s_usrdir_path[CELL_GAME_HOST_PATH_MAX] = "";
@@ -131,7 +161,7 @@ static int dir_exists(const char* path)
     HOST_STAT_T st;
     if (HOST_STAT(path, &st) != 0)
         return 0;
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     return (st.st_mode & _S_IFDIR) != 0;
 #else
     return S_ISDIR(st.st_mode);
@@ -142,10 +172,15 @@ static int dir_exists(const char* path)
  * so installation checks use the destination volume, without creating data. */
 static s32 content_free_kb(void)
 {
+    const char* root = content_root();
+    if (!root)
+        return 0; /* No configured volume to query; never use an unresolved default. */
     char path[CELL_GAME_HOST_PATH_MAX];
-    snprintf(path, sizeof(path), "%s", s_content_path[0] ? s_content_path : ".");
+    const int written = snprintf(path, sizeof(path), "%s", root);
+    if (written < 0 || (size_t)written >= sizeof path)
+        return 0;
     for (;;) {
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
         ULARGE_INTEGER available;
         if (GetDiskFreeSpaceExA(path, &available, NULL, NULL)) {
             u64 kb = available.QuadPart / 1024;
@@ -153,6 +188,13 @@ static s32 content_free_kb(void)
         }
         DWORD error = GetLastError();
         if (error != ERROR_PATH_NOT_FOUND && error != ERROR_FILE_NOT_FOUND) break;
+#elif defined(PS3RECOMP_UWP)
+        uint64_t available = 0;
+        if (uwp_disk_free_bytes(path, &available) == 0) {
+            u64 kb = available / 1024;
+            return kb > INT32_MAX ? INT32_MAX : (s32)kb;
+        }
+        if (errno != ENOENT && errno != ENOTDIR) break;
 #else
         struct statvfs info;
         if (statvfs(path, &info) == 0) {
@@ -345,10 +387,11 @@ void cellGame_init_from_paramsfo(const char* sfo_path)
  * read it to tell which update they are. Resolved like content_root(). */
 static void apply_patch_sfo(void)
 {
-    const char* hdd0 = getenv("PS3_HDD0_ROOT");
-    if (!hdd0 || !*hdd0) hdd0 = (ppu_vfs_root && *ppu_vfs_root) ? ppu_vfs_root : ".";
+    const char* root = content_root();
+    if (!root) return;
     char p[1024], cat[16], ver[16];
-    snprintf(p, sizeof p, "%s/game/%s/PARAM.SFO", hdd0, s_title_id);
+    const int written = snprintf(p, sizeof p, "%s/%s/PARAM.SFO", root, s_title_id);
+    if (written < 0 || (size_t)written >= sizeof p) return;
     if (sfo_read_string(p, "CATEGORY", cat, sizeof cat) != 0 || strcmp(cat, "GD") != 0) return;
     if (sfo_read_string(p, "APP_VER", ver, sizeof ver) != 0 || !ver[0]) return;
     strncpy(s_app_ver, ver, sizeof(s_app_ver) - 1); s_app_ver[sizeof(s_app_ver) - 1] = '\0';
@@ -366,15 +409,37 @@ static void apply_patch_sfo(void)
 static void sfo_autoload(void)
 {
     if (s_sfo_loaded) return;
-    const char* root = (ppu_vfs_root && *ppu_vfs_root) ? ppu_vfs_root : ".";
+    char paths[2][1024] = {{0}};
+#ifdef PS3RECOMP_UWP
+    If2UwpVfsRoots roots;
+    roots.disc = getenv("PS3_VFS_ROOT");
+    roots.hdd0 = getenv("PS3_HDD0_ROOT");
+    roots.hdd1 = getenv("PS3_HDD1_ROOT");
+    roots.local_state = getenv("IF2_LOCAL_STATE_ROOT");
+    roots.flash = getenv("PS3_DEV_FLASH");
+    roots.usb = getenv("PS3_USB_ROOT");
+    const char* guests[] = {
+        "/dev_bdvd/PS3_GAME/PARAM.SFO", "/dev_bdvd/PARAM.SFO"
+    };
+    for (int i = 0; i < 2; i++) {
+        if (if2_uwp_vfs_map(&roots, guests[i], paths[i], sizeof paths[i]) != 0)
+            paths[i][0] = '\0';
+    }
+#else
+    const char* root = getenv("PS3_VFS_ROOT");
+    if (!root || !*root) root = (ppu_vfs_root && *ppu_vfs_root) ? ppu_vfs_root : ".";
     const char* sub[] = { "PS3_GAME/PARAM.SFO", "PARAM.SFO" };
     for (int i = 0; i < 2; i++) {
-        char p[1024];
-        snprintf(p, sizeof p, "%s/%s", root, sub[i]);
-        FILE* f = fopen(p, "rb");
+        const int written = snprintf(paths[i], sizeof paths[i], "%s/%s", root, sub[i]);
+        if (written < 0 || (size_t)written >= sizeof paths[i]) paths[i][0] = '\0';
+    }
+#endif
+    for (int i = 0; i < 2; i++) {
+        if (!paths[i][0]) continue;
+        FILE* f = fopen(paths[i], "rb");
         if (!f) continue;
         fclose(f);
-        cellGame_init_from_paramsfo(p);
+        cellGame_init_from_paramsfo(paths[i]);
         return;
     }
 }
@@ -387,12 +452,21 @@ const char* cellGame_get_title_id(void) { sfo_autoload(); return s_title_id; }
  * not booted yet: cellGame_ss_apply). */
 static void game_boot_paths(void)
 {
-    snprintf(s_content_info_path, sizeof(s_content_info_path),
-             "%s/%s", content_root(), s_title_id);
-    snprintf(s_usrdir_path, sizeof(s_usrdir_path),
-             "%s/%s/USRDIR", content_root(), s_title_id);
-    snprintf(s_tmp_path, sizeof(s_tmp_path),
-             "%s/%s_TMP", content_root(), s_title_id);
+    const char* root = content_root();
+    s_content_info_path[0] = s_usrdir_path[0] = s_tmp_path[0] = '\0';
+    if (!root) return;
+    const int info_n = snprintf(s_content_info_path, sizeof s_content_info_path,
+                                "%s/%s", root, s_title_id);
+    const int usr_n = snprintf(s_usrdir_path, sizeof s_usrdir_path,
+                               "%s/%s/USRDIR", root, s_title_id);
+    const int tmp_n = snprintf(s_tmp_path, sizeof s_tmp_path,
+                               "%s/%s_TMP", root, s_title_id);
+    if (info_n < 0 || usr_n < 0 || tmp_n < 0 ||
+        (size_t)info_n >= sizeof s_content_info_path ||
+        (size_t)usr_n >= sizeof s_usrdir_path || (size_t)tmp_n >= sizeof s_tmp_path) {
+        s_content_info_path[0] = s_usrdir_path[0] = s_tmp_path[0] = '\0';
+        return;
+    }
 
 #ifdef _WIN32
     for (char* p = s_content_info_path; *p; p++) if (*p == '/') *p = '\\';
@@ -452,20 +526,17 @@ s32 cellGameContentPermit(char* contentInfoPath, char* usrdirPath)
            s_check_is_disc ? "/dev_bdvd/PS3_GAME" : "game-data dir");
 
     if (!s_check_is_disc) {
-        /* Ensure directories exist. IMPORTANT: also create them at the SAME host
-         * location the VFS (ppu_fs.cpp host_path) maps /dev_hdd0/game/<title>/ to,
-         * i.e. $ppu_vfs_root/game/<title>/. cellGame historically only created
-         * ./gamedata/dev_hdd0/game/... which cellFs never looks at, so a game that
-         * polls cellFsStat for its game-data USRDIR (LBP's boot bringup stage) stalls
-         * forever and exits. Create it where cellFs will actually find it. */
-        ensure_dirs(s_content_info_path);
-        ensure_dirs(s_usrdir_path);
-        {
-            extern const char* ppu_vfs_root;
-            char vpath[CELL_GAME_HOST_PATH_MAX];
-            snprintf(vpath, sizeof vpath, "%s/game/%s/USRDIR", ppu_vfs_root, s_check_dir);
-            ensure_dirs(vpath);
-        }
+        /* Create the same host directory that the VFS maps for this content. */
+        const char* root = content_root();
+        if (!root) return CELL_GAME_ERROR_ACCESS_ERROR;
+        char info[CELL_GAME_HOST_PATH_MAX], usr[CELL_GAME_HOST_PATH_MAX];
+        const int info_n = snprintf(info, sizeof info, "%s/%s", root, s_check_dir);
+        const int usr_n = snprintf(usr, sizeof usr, "%s/%s/USRDIR", root, s_check_dir);
+        if (info_n < 0 || usr_n < 0 || (size_t)info_n >= sizeof info ||
+            (size_t)usr_n >= sizeof usr)
+            return CELL_GAME_ERROR_BOOTPATH;
+        ensure_dirs(info);
+        ensure_dirs(usr);
     }
 
     /* Both paths are GUEST addresses; format into a host temp, copy into the
@@ -507,8 +578,14 @@ s32 cellGameDataCheck(u32 type, const char* dirName, CellGameContentSize* size)
     strncpy(s_check_dir, check_dir, sizeof(s_check_dir) - 1);
     s_check_dir[sizeof(s_check_dir) - 1] = '\0';
 
-    char path[CELL_GAME_HOST_PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s", content_root(), check_dir);
+    char path[CELL_GAME_HOST_PATH_MAX] = "";
+    if (type != 1) {
+        const char* root = content_root();
+        if (!root) return CELL_GAME_ERROR_ACCESS_ERROR;
+        const int written = snprintf(path, sizeof path, "%s/%s", root, check_dir);
+        if (written < 0 || (size_t)written >= sizeof path)
+            return CELL_GAME_ERROR_BOOTPATH;
+    }
 
     uint32_t size_ea = (uint32_t)(uintptr_t)size;
     if (size_ea) {
@@ -788,14 +865,20 @@ s32 cellGameCreateGameData(CellGameSetInitParams* init, char* tmp_contentInfoPat
      * precedes this call, which is exactly what firmware creates. */
     const char* create_dir = s_check_dir[0] ? s_check_dir : s_title_id;
 
+    const char* root = content_root();
+    if (!root) return CELL_GAME_ERROR_ACCESS_ERROR;
     char path[CELL_GAME_HOST_PATH_MAX];
-    snprintf(path, sizeof(path), "%s/%s", content_root(), create_dir);
+    const int path_n = snprintf(path, sizeof path, "%s/%s", root, create_dir);
+    if (path_n < 0 || (size_t)path_n >= sizeof path)
+        return CELL_GAME_ERROR_BOOTPATH;
 
     ensure_dirs(path);
 
     /* Also create USRDIR */
     char usrdir[CELL_GAME_HOST_PATH_MAX];
-    snprintf(usrdir, sizeof(usrdir), "%s/USRDIR", path);
+    const int usr_n = snprintf(usrdir, sizeof usrdir, "%s/USRDIR", path);
+    if (usr_n < 0 || (size_t)usr_n >= sizeof usrdir)
+        return CELL_GAME_ERROR_BOOTPATH;
     ensure_dirs(usrdir);
 
     /* Host paths are only for host filesystem access. Guest code feeds these

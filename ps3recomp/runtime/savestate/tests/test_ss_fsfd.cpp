@@ -627,7 +627,7 @@ int main(int argc, char** argv)
 
         /* a file open for writing: a save's check() refuses it; an image
          * captured past it (no check here) is refused by check_image */
-        const int w = p_open("/app_home/w.bin", 1 | 0x200);      /* (ppu_fs's O_WRONLY | O_CREAT) */
+        const int w = p_open("/app_home/w.bin", 1 | 000100);     /* O_WRONLY | PS3 O_CREAT */
         CHECK(w > 0, "a write-open fd");
         why[0] = 0;
         CHECK(ops->check(why, sizeof why) == SS_REASON_FILE_WRITE, "check refuses the write-open fd: %s", why);

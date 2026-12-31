@@ -358,9 +358,33 @@ ps3_stat->st_ctime  = host_to_be64(host_stat.st_ctime);
 | `CELL_FS_O_RDONLY` | 0 | `GENERIC_READ` | `O_RDONLY` |
 | `CELL_FS_O_WRONLY` | 1 | `GENERIC_WRITE` | `O_WRONLY` |
 | `CELL_FS_O_RDWR` | 2 | `GENERIC_READ \| GENERIC_WRITE` | `O_RDWR` |
-| `CELL_FS_O_CREAT` | 0x100 | `CREATE_ALWAYS` | `O_CREAT` |
-| `CELL_FS_O_TRUNC` | 0x200 | `TRUNCATE_EXISTING` | `O_TRUNC` |
-| `CELL_FS_O_APPEND` | 0x400 | `FILE_APPEND_DATA` | `O_APPEND` |
+| `CELL_FS_O_CREAT` | 0x40 (`000100`) | `OPEN_ALWAYS` / `CREATE_NEW` with `CELL_FS_O_EXCL` | `O_CREAT` |
+| `CELL_FS_O_EXCL` | 0x80 (`000200`) | `CREATE_NEW` | `O_EXCL` |
+| `CELL_FS_O_TRUNC` | 0x200 (`001000`) | `TRUNCATE_EXISTING` / `CREATE_ALWAYS` with `CELL_FS_O_CREAT` | `O_TRUNC` |
+| `CELL_FS_O_APPEND` | 0x400 (`002000`) | `FILE_APPEND_DATA` | `O_APPEND` |
+
+### UWP/AppContainer storage roots
+
+The UWP shell publishes absolute roots before a dry-run launch:
+
+- `PS3_VFS_ROOT`: the disc root containing the selected `PS3_GAME` layout.
+- `PS3_HDD0_ROOT` and `PS3_HDD1_ROOT`: `<selected-storage>\\hdd0` and
+  `<selected-storage>\\hdd1`.
+- `IF2_LOCAL_STATE_ROOT`: the application's writable `LocalFolder`.
+- `PS3_ISO_PATH`: the selected image, or empty for a folder launch.
+
+`PS3_DEV_FLASH` and `PS3_USB_ROOT` are separate explicit roots. They are not
+inferred from a game folder; without them, firmware and removable-device guest
+paths are rejected instead of being borrowed from the disc. Relative host roots
+are rejected because they would depend on the process working directory.
+
+UWP file operations use the FromApp APIs and the `uwp_fs.c` descriptors; there
+is no desktop CRT path fallback. Save data defaults to
+`PS3_HDD0_ROOT/home/00000001/savedata`, with the LocalState `hdd0` fallback when
+no HDD root was published. `PS3_SAVEDATA_DIR` can override it with an absolute
+path, or a relative path beneath a configured absolute root. If no root can be
+resolved, save operations fail closed rather than writing at `/` or in the
+process working directory.
 
 ---
 

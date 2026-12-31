@@ -23,9 +23,11 @@
 #include "ps3emu/yz_runtime_config.h"
 #include "ps3emu/yz_frontier_trace.h"
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) || defined(PS3RECOMP_UWP)
 
-/* Non-Windows: the whole path is a no-op (D3D12 is Windows-only). */
+/* Non-Windows and UWP: the live-draw overlay is a no-op.  Its desktop
+ * Win32/GDI window and input path are not AppContainer-safe; the core D3D12
+ * renderer remains in the shell. */
 int  rsx_live_draw_enabled(void) { return 0; }
 int  rsx_live_draw_init(void* hwnd, u32 w, u32 h, rsx_live_guest_ptr_fn f, void* u)
 { (void)hwnd; (void)w; (void)h; (void)f; (void)u; return 0; }
@@ -64,7 +66,7 @@ int  rsx_live_draw_debug_dump_surface(u32 l, u32 o, const char* p)
 void rsx_live_draw_set_a010_camera_matrix(const float* m) { (void)m; }
 void rsx_live_draw_shutdown(void) {}
 
-#else /* _WIN32 */
+#else /* desktop Windows */
 
 #define _CRT_SECURE_NO_WARNINGS
 

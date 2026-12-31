@@ -16,9 +16,11 @@
 
 #include "../../include/ps3emu/ps3types.h"
 #include "../../include/ps3emu/error_codes.h"
+#include "../../include/ps3emu/boot_log.h"
 
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
 #include <assert.h>
 
@@ -36,19 +38,67 @@ extern "C" {
 #endif
 
 /* ---------------------------------------------------------------------------
+ * AppContainer memory routing
+ *
+ * Guest RAM is data, never host-native executable code.  Use the FromApp
+ * allocation/protection APIs on UWP; do not silently fall back to the desktop
+ * VirtualAlloc/VirtualProtect pair.  The desktop mapping remains unchanged.
+ * -----------------------------------------------------------------------*/
+#ifdef PS3RECOMP_UWP
+#  include <memoryapi.h>
+static inline void* vm_alloc_from_app(void* address, SIZE_T bytes, DWORD type, DWORD protect)
+{
+    void* result = VirtualAllocFromApp(address, bytes, type, protect);
+    if (!result) {
+        ds_boot_log_c("[vm] VirtualAllocFromApp failed address=%p bytes=%llu type=0x%lX protect=0x%lX win32=%lu",
+                      address, (unsigned long long)bytes, type, protect,
+                      (unsigned long)GetLastError());
+    }
+    return result;
+}
+#  define PS3_ALLOC   vm_alloc_from_app
+#  define PS3_PROTECT VirtualProtectFromApp
+#else
+#  define PS3_ALLOC   VirtualAlloc
+#  define PS3_PROTECT VirtualProtect
+#endif
+
+/* ---------------------------------------------------------------------------
  * Address space constants
  * -----------------------------------------------------------------------*/
 #define VM_TOTAL_SIZE       0x100000000ull   /* 4 GB virtual address space */
 #define VM_MAIN_MEM_BASE    0x00010000u
 #define VM_MAIN_MEM_SIZE    0x10000000u      /* 256 MB main memory */
 #define VM_RSX_BASE         0x10000000u
-#define VM_RSX_SIZE         0x10000000u      /* 256 MB RSX */
+#define VM_RSX_SIZE         0x10000000u      /* 256 MB RSX mapped-main aperture */
+#define VM_RSX_LOCAL_BASE   0xC0000000u      /* cellGcm localAddress */
+#define VM_RSX_LOCAL_SIZE   0x10000000u      /* 256 MiB local VRAM */
 #define VM_SPU_BASE         0x30000000u
 #define VM_SPU_WINDOW_SIZE  0x00040000u      /* 256 KB per SPU LS */
 #define VM_STACK_BASE       0xD0000000u
 #define VM_STACK_REGION     0x10000000u      /* 256 MB stack region */
 
 #define VM_PPU_STACK_SIZE   0x00100000u      /* 1 MB default PPU stack */
+
+/* The top 16 MB of the stack region holds one private guest stack per host
+ * thread for HLE -> guest callbacks (ppu_guest_call). vm_stack_allocate()
+ * stops below it. */
+#define VM_CB_STACK_REGION  0x01000000u
+#define VM_CB_STACK_BASE    (VM_STACK_BASE + VM_STACK_REGION - VM_CB_STACK_REGION)
+#define VM_CB_STACK_SIZE    0x00040000u      /* 256 KB per host thread, 64 slots */
+
+/* Loader-owned main/worker TLS images. User allocations must skip this window. */
+#define VM_PPU_TLS_BASE     0x10F00000u
+#define VM_PPU_TLS_SIZE     0x00100000u
+
+/* Dedicated guest windows owned by runtime allocators, not LV2 mmapper. */
+#define VM_HLE_HEAP_BASE    0x50000000u
+#define VM_HLE_HEAP_SIZE    0x08000000u
+#define VM_AUDIO_BASE       0x58000000u
+#define VM_AUDIO_PORT_SIZE  0x00200000u
+#define VM_AUDIO_SIZE       0x01000000u
+#define VM_SYS_VM_BASE      0x60000000u
+#define VM_SYS_VM_SIZE      0x10000000u
 
 /* Home for guest-visible structures the RUNTIME injects -- the GCM label window,
  * the control register (put/get/ref) and the IO<->EA offset tables. These must
@@ -72,7 +122,8 @@ extern "C" {
  * So it is a variable, not a constant: a port that knows its title's memory map
  * assigns ppu_hle_inject_base before it runs any guest code, and everything
  * derived from VM_HLE_INJECT_BASE follows. The default is the historical value.
- * The window needs 0x8000 bytes and the title only ever learns these addresses
+ * The window includes RSX reports, codec scratch and the 24-bit semaphore area;
+ * reserve 16 MB. The title only ever learns these addresses
  * through cellGcmGetLabelAddress / cellGcmGetControlRegister /
  * cellGcmGetOffsetTable, so it is free to move. */
 #ifdef __cplusplus
@@ -83,6 +134,7 @@ extern uint32_t ppu_hle_inject_base;
 }
 #endif
 #define VM_HLE_INJECT_BASE  ppu_hle_inject_base
+#define VM_HLE_INJECT_SIZE  0x01000000u
 
 #define VM_PAGE_SIZE        0x00001000u      /* 4 KB: the GUEST page size */
 
@@ -120,7 +172,7 @@ extern uint8_t* vm_base;
 
 #ifndef _WIN32
 /* mprotect over the host pages covering [addr, addr+size). */
-static inline int vm__mprotect_pages(uint32_t addr, uint32_t size, int prot)
+static inline int vm__mprotect_pages(uint32_t addr, uint64_t size, int prot)
 {
     uint64_t pg = vm_host_page_size();
     uint64_t a0 = (uint64_t)addr & ~(pg - 1u);
@@ -140,6 +192,10 @@ extern uint32_t ppu_vm_size;
  * -----------------------------------------------------------------------*/
 
 static inline void vm_shutdown(void);
+static inline int32_t vm_commit(uint32_t addr, uint32_t size);
+#ifdef PS3RECOMP_UWP
+static inline int32_t vm_uwp_commit_boot_regions(void);
+#endif
 
 /*
  * Reserve the host address range and commit the main memory region.
@@ -177,19 +233,27 @@ static inline int32_t vm_init(void)
      * failing outright beats carrying on unaligned.
      */
     for (int attempt = 0; attempt < 8 && !vm_base; attempt++) {
-        uint8_t* probe = (uint8_t*)VirtualAlloc(NULL, (SIZE_T)(VM_TOTAL_SIZE * 2),
+        uint8_t* probe = (uint8_t*)PS3_ALLOC(NULL, (SIZE_T)(VM_TOTAL_SIZE * 2),
                                                 MEM_RESERVE, PAGE_NOACCESS);
         if (!probe) break;
         uint8_t* aligned = (uint8_t*)(((uintptr_t)probe + (uintptr_t)VM_TOTAL_SIZE - 1u)
                                       & ~((uintptr_t)VM_TOTAL_SIZE - 1u));
         VirtualFree(probe, 0, MEM_RELEASE);
-        vm_base = (uint8_t*)VirtualAlloc(aligned, (SIZE_T)VM_TOTAL_SIZE,
+        vm_base = (uint8_t*)PS3_ALLOC(aligned, (SIZE_T)VM_TOTAL_SIZE,
                                          MEM_RESERVE, PAGE_NOACCESS);
     }
     if (!vm_base) return CELL_ENOMEM;
 
+#ifdef PS3RECOMP_UWP
+    /* AppContainer does not provide the desktop fault-driven paging path.
+     * Commit the fixed data windows explicitly; vm_commit splits large requests. */
+    if (vm_uwp_commit_boot_regions() != CELL_OK) {
+        vm_shutdown();
+        return CELL_ENOMEM;
+    }
+#else
     /* Commit main memory region (256 MB, read/write) */
-    if (!VirtualAlloc(vm_base + VM_MAIN_MEM_BASE, VM_MAIN_MEM_SIZE,
+    if (!PS3_ALLOC(vm_base + VM_MAIN_MEM_BASE, VM_MAIN_MEM_SIZE,
                       MEM_COMMIT, PAGE_READWRITE)) {
         VirtualFree(vm_base, 0, MEM_RELEASE);
         vm_base = NULL;
@@ -197,12 +261,13 @@ static inline int32_t vm_init(void)
     }
 
     /* Commit stack region */
-    if (!VirtualAlloc(vm_base + VM_STACK_BASE, VM_STACK_REGION,
+    if (!PS3_ALLOC(vm_base + VM_STACK_BASE, VM_STACK_REGION,
                       MEM_COMMIT, PAGE_READWRITE)) {
         VirtualFree(vm_base, 0, MEM_RELEASE);
         vm_base = NULL;
         return CELL_ENOMEM;
     }
+#endif
 
 #else /* POSIX */
     /* Over-map and trim: ask for twice the space, keep the 4 GB aligned window
@@ -253,8 +318,12 @@ static inline int32_t vm_init(void)
         return CELL_ENOMEM;
     }
 
-    /* Zero main memory */
+    /* Fresh MEM_COMMIT pages are already zero on UWP; avoid touching the whole
+     * 256 MiB main window during initialization.  Desktop retains its explicit
+     * zeroing behavior. */
+#ifndef PS3RECOMP_UWP
     memset(vm_base + VM_MAIN_MEM_BASE, 0, VM_MAIN_MEM_SIZE);
+#endif
 
     return CELL_OK;
 }
@@ -278,43 +347,119 @@ static inline void vm_shutdown(void)
 
 static inline int32_t vm_commit(uint32_t addr, uint32_t size)
 {
-    if (!VM_READY) return CELL_EFAULT;
-    size = VM_ALIGN_UP(size, VM_PAGE_SIZE);
+    if (!VM_READY) {
+        ds_boot_log_c("[vm] vm_commit without initialized memory addr=0x%08X size=0x%X", addr, size);
+        return CELL_EFAULT;
+    }
+    if (!size) return CELL_EINVAL;
 
-#ifdef _WIN32
-    if (!VirtualAlloc(vm_base + addr, size, MEM_COMMIT, PAGE_READWRITE))
+    const uint64_t start = (uint64_t)addr & ~(uint64_t)(VM_PAGE_SIZE - 1u);
+    const uint64_t end = ((uint64_t)addr + (uint64_t)size + VM_PAGE_SIZE - 1u) &
+                         ~(uint64_t)(VM_PAGE_SIZE - 1u);
+    if (end > VM_TOTAL_SIZE || end <= start) {
+        ds_boot_log_c("[vm] vm_commit out of range addr=0x%08X size=0x%X", addr, size);
+        return CELL_EINVAL;
+    }
+    const uint64_t bytes = end - start;
+
+#ifdef PS3RECOMP_UWP
+    /* Do not turn a guest request into one multi-GiB OS commit.  Each request
+     * is at most 64 MiB and remains page aligned. */
+    uint64_t remaining = bytes;
+    for (uint64_t cursor = start; remaining != 0;) {
+        const SIZE_T chunk = (SIZE_T)(remaining > 64ull * 1024 * 1024
+                                      ? 64ull * 1024 * 1024 : remaining);
+        if (!PS3_ALLOC(vm_base + cursor, chunk, MEM_COMMIT, PAGE_READWRITE))
+            return CELL_ENOMEM;
+        cursor += chunk;
+        remaining -= chunk;
+    }
+#elif defined(_WIN32)
+    if (!PS3_ALLOC(vm_base + start, (SIZE_T)bytes, MEM_COMMIT, PAGE_READWRITE))
         return CELL_ENOMEM;
 #else
-    if (vm__mprotect_pages(addr, size, PROT_READ | PROT_WRITE) != 0)
+    if (vm__mprotect_pages((uint32_t)start, bytes, PROT_READ | PROT_WRITE) != 0)
         return CELL_ENOMEM;
 #endif
 
     return CELL_OK;
 }
 
+#ifdef PS3RECOMP_UWP
+/* There is no UWP vectored-exception demand pager in this port. Reserve the
+ * flat address space, then commit the fixed data windows used by the runtime.
+ * Keep the callback/TLS/RSX-local windows separate: their addresses are part
+ * of the guest ABI, and mmapper/user allocations must not silently claim them.
+ * vm_commit splits large requests into bounded OS commits. */
+static inline int32_t vm_uwp_commit_boot_regions(void)
+{
+    /* ppu_hle_inject_base is selected at runtime, so this automatic array
+     * cannot be static const (C requires constant initializers for those). */
+    const struct { uint32_t base, size; const char* name; } fixed[] = {
+        { 0, VM_MAIN_MEM_BASE + VM_MAIN_MEM_SIZE, "main + low compatibility page" },
+        { VM_RSX_LOCAL_BASE, VM_RSX_LOCAL_SIZE, "RSX local VRAM" },
+        { VM_STACK_BASE, VM_STACK_REGION, "worker and callback stacks" },
+        { VM_PPU_TLS_BASE, VM_PPU_TLS_SIZE, "PPU TLS" },
+        { VM_SPU_BASE, 8u * VM_SPU_WINDOW_SIZE, "SPU local-store windows" },
+        { VM_HLE_INJECT_BASE, VM_HLE_INJECT_SIZE, "HLE/RSX scratch" }
+    };
+    ds_boot_log_c("[vm] UWP explicit MEM_COMMIT; no vectored demand pager");
+    for (size_t i = 0; i < sizeof fixed / sizeof fixed[0]; ++i) {
+        if (vm_commit(fixed[i].base, fixed[i].size) != CELL_OK) {
+            ds_boot_log_c("[vm] boot commit failed %s addr=0x%08X bytes=0x%X",
+                          fixed[i].name, fixed[i].base, fixed[i].size);
+            return CELL_ENOMEM;
+        }
+        ds_boot_log_c("[vm] committed %s addr=0x%08X bytes=0x%X RW",
+                      fixed[i].name, fixed[i].base, fixed[i].size);
+    }
+    return CELL_OK;
+}
+#endif
+
 static inline int32_t vm_protect(uint32_t addr, uint32_t size, int read, int write, int exec)
 {
     if (!VM_READY) return CELL_EFAULT;
-    size = VM_ALIGN_UP(size, VM_PAGE_SIZE);
+    if (!size) return CELL_EINVAL;
+    const uint64_t start = (uint64_t)addr & ~(uint64_t)(VM_PAGE_SIZE - 1u);
+    const uint64_t end = ((uint64_t)addr + (uint64_t)size + VM_PAGE_SIZE - 1u) &
+                         ~(uint64_t)(VM_PAGE_SIZE - 1u);
+    if (end > VM_TOTAL_SIZE || end <= start) return CELL_EINVAL;
+    const uint64_t bytes = end - start;
 
 #ifdef _WIN32
+#ifdef PS3RECOMP_UWP
+    /* Guest RAM is never executed.  Reject an executable request instead of
+     * silently granting W+X or requiring a desktop/JIT capability here. */
+    if (exec) {
+        ds_boot_log_c("[vm] refusing executable guest mapping addr=0x%08X size=0x%X", addr, size);
+        return CELL_EINVAL;
+    }
+    DWORD prot = PAGE_NOACCESS;
+    if (write) prot = PAGE_READWRITE;
+    else if (read) prot = PAGE_READONLY;
+#else
     DWORD prot = PAGE_NOACCESS;
     if (read && write && exec) prot = PAGE_EXECUTE_READWRITE;
     else if (read && write)    prot = PAGE_READWRITE;
     else if (read && exec)     prot = PAGE_EXECUTE_READ;
     else if (read)             prot = PAGE_READONLY;
     else if (exec)             prot = PAGE_EXECUTE;
+#endif
 
     DWORD old;
-    if (!VirtualProtect(vm_base + addr, size, prot, &old))
+    if (!PS3_PROTECT(vm_base + start, (SIZE_T)bytes, prot, &old)) {
+        ds_boot_log_c("[vm] protection change failed addr=0x%08X size=0x%X protect=0x%lX win32=%lu",
+                      addr, size, prot, (unsigned long)GetLastError());
         return CELL_EFAULT;
+    }
 #else
     int prot = PROT_NONE;
     if (read)  prot |= PROT_READ;
     if (write) prot |= PROT_WRITE;
     if (exec)  prot |= PROT_EXEC;
 
-    if (vm__mprotect_pages(addr, size, prot) != 0)
+    if (vm__mprotect_pages((uint32_t)start, bytes, prot) != 0)
         return CELL_EFAULT;
 #endif
 
@@ -335,7 +480,7 @@ typedef struct vm_stack_alloc {
 static inline void vm_stack_alloc_init(vm_stack_alloc* sa)
 {
     sa->next_addr  = VM_STACK_BASE;
-    sa->region_end = VM_STACK_BASE + VM_STACK_REGION;
+    sa->region_end = VM_CB_STACK_BASE;   /* callback stacks above, see VM_CB_STACK_REGION */
 }
 
 /*
@@ -345,25 +490,27 @@ static inline void vm_stack_alloc_init(vm_stack_alloc* sa)
  */
 static inline uint32_t vm_stack_allocate(vm_stack_alloc* sa, uint32_t stack_size)
 {
+    if (!sa || !stack_size) return 0;
     /* Host page granularity throughout: the guard must be exactly one host
-     * page, and the stack above it must start on a host page boundary, or a
-     * 16 KB host would either refuse the mprotect or protect part of the
-     * stack itself. On a 4 KB host this is the layout it always was. */
-    uint32_t pg = vm_host_page_size();
-    stack_size = VM_ALIGN_UP(stack_size, pg);
+     * page, and the stack above it must start on a host page boundary. */
+    const uint32_t pg = vm_host_page_size();
+    const uint64_t aligned = ((uint64_t)stack_size + pg - 1u) & ~(uint64_t)(pg - 1u);
+    const uint64_t total = aligned + pg; /* stack plus guard page */
+    if (sa->next_addr > sa->region_end ||
+        total > (uint64_t)sa->region_end - sa->next_addr || total > UINT32_MAX)
+        return 0;
 
-    /* Add a guard page */
-    uint32_t total = stack_size + pg;
-
-    if (sa->next_addr + total > sa->region_end)
-        return 0; /* out of stack space */
-
-    uint32_t base = sa->next_addr;
-    sa->next_addr += total;
-
-    /* Guard page at the bottom (no access) */
+    const uint32_t base = sa->next_addr;
+#ifdef PS3RECOMP_UWP
+    /* Reserved pages are not necessarily committed.  Commit before changing
+     * protection, and do not consume the bump allocation on failure. */
+    if (vm_commit(base, (uint32_t)total) != CELL_OK) return 0;
+    if (vm_protect(base, pg, 0, 0, 0) != CELL_OK) return 0;
+#else
+    /* Guard page at the bottom (no access). */
     vm_protect(base, pg, 0, 0, 0);
-
+#endif
+    sa->next_addr += (uint32_t)total;
     return base + pg; /* skip the guard page */
 }
 

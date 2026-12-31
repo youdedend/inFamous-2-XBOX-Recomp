@@ -10,8 +10,9 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include "../../runtime/platform/if2_host_stat.h"
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 #include <direct.h>
 #define mkdir_p(path, mode) _mkdir(path)
 #else
@@ -47,8 +48,8 @@ s32 cellFsUtilGetFileSize(const char* path, u64* size)
     path = GUEST_PTR(path, const char*);
     if (!path || !size) return (s32)CELL_FS_UTIL_ERROR_INVALID_ARGUMENT;
 
-    struct stat st;
-    if (stat(path, &st) != 0)
+    IF2_STAT_T st;
+    if (IF2_STAT(path, &st) != 0)
         return (s32)CELL_FS_UTIL_ERROR_NOT_FOUND;
 
     vm_write64((u32)(uintptr_t)size, (u64)st.st_size);
@@ -117,6 +118,6 @@ s32 cellFsUtilExists(const char* path)
 {
     path = GUEST_PTR(path, const char*);
     if (!path) return 0;
-    struct stat st;
-    return (stat(path, &st) == 0) ? 1 : 0;
+    IF2_STAT_T st;
+    return (IF2_STAT(path, &st) == 0) ? 1 : 0;
 }

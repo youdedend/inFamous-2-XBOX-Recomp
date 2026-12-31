@@ -17,6 +17,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/test_xbox_round1.py
+          python3 scripts/test_xbox_round2.py
           python3 scripts/xbox_preflight_audit.py --root . --scorecard
           c++ -std=c++17 -Wall -Wextra -Werror -Ixbox -I. \
             xbox/ui/tests/test_ui_model.cpp -o /tmp/if2_model_tests
@@ -24,7 +25,7 @@ jobs:
           c++ -std=c++17 -Wall -Wextra -Werror -I. -c xbox/ui/ui_d3d12.cpp -o /tmp/if2_ui_d3d12.o
           c++ -std=c++17 -Wall -Wextra -Werror -I. -c xbox/if2_graphics.cpp -o /tmp/if2_graphics.o
           c++ -std=c++17 -Wall -Wextra -Werror -I. -c xbox/dryrun_guest.cpp -o /tmp/if2_dryrun_guest.o
-          python3 -m py_compile scripts/test_xbox_round1.py scripts/xbox_preflight_audit.py xbox/ui/gen_theme_c.py xbox/Assets/generate_assets.py
+          python3 -m py_compile scripts/test_xbox_round1.py scripts/test_xbox_round2.py scripts/xbox_preflight_audit.py xbox/ui/gen_theme_c.py xbox/Assets/generate_assets.py
           git diff --check
 
   uwp:
