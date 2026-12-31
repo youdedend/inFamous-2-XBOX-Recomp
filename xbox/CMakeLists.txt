@@ -53,11 +53,11 @@ if(NOT _if2_sdk_root OR NOT EXISTS "${_if2_sdk_root}/UnionMetadata")
     set(_if2_sdk_root "C:/Program Files (x86)/Windows Kits/10")
 endif()
 set(_if2_sdk_version "")
-if(CMAKE_SYSTEM_VERSION MATCHES "^10\\." AND
+if(CMAKE_SYSTEM_VERSION MATCHES "^10[.]" AND
    EXISTS "${_if2_sdk_root}/UnionMetadata/${CMAKE_SYSTEM_VERSION}/Windows.winmd")
     set(_if2_sdk_version "${CMAKE_SYSTEM_VERSION}")
 else()
-    file(GLOB _if2_sdk_versions RELATIVE "${_if2_sdk_root}/UnionMetadata" "10.*")
+    file(GLOB _if2_sdk_versions LIST_DIRECTORIES true RELATIVE "${_if2_sdk_root}/UnionMetadata" "10.*")
     list(SORT _if2_sdk_versions COMPARE NATURAL ORDER DESCENDING)
     foreach(_if2_version IN LISTS _if2_sdk_versions)
         if(EXISTS "${_if2_sdk_root}/UnionMetadata/${_if2_version}/Windows.winmd")
