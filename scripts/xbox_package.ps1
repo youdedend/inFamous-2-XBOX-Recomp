@@ -68,7 +68,7 @@ foreach ($name in $required) {
 }
 
 $package = Join-Path $out 'InFamous2Recomp.appx'
-& $makeappxPath pack /d $stage /p $package /ov
+& $makeappxPath pack /d $stage /p $package /o
 if ($LASTEXITCODE -ne 0) { throw "makeappx failed with exit code $LASTEXITCODE" }
 Get-FileHash $package -Algorithm SHA256 | Format-List
 Write-Host "Unsigned Round 1 package: $package"
