@@ -37,8 +37,12 @@ jobs:
       - name: Preflight before compiling
         shell: pwsh
         run: |
-          python scripts/xbox_preflight_audit.py --root . --scorecard
-          if ($LASTEXITCODE -ne 0) { throw "Preflight failed" }
+          $preflightOutput = @(python scripts/xbox_preflight_audit.py --root . --scorecard 2>&1)
+          $preflightExit = $LASTEXITCODE
+          $preflightOutput | ForEach-Object { Write-Host $_ }
+          if ($preflightExit -ne 0) {
+            throw "Preflight failed (exit $preflightExit): $($preflightOutput -join [Environment]::NewLine)"
+          }
 
       - name: Configure MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
