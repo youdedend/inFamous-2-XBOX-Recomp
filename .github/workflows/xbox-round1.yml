@@ -1,0 +1,199 @@
+name: inFAMOUS 2 Xbox Round 1 dry-run
+
+on:
+  push:
+    branches: [main, 'arena/**']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host model and boundary tests
+        run: |
+          set -euo pipefail
+          python3 scripts/test_xbox_round1.py
+          python3 scripts/xbox_preflight_audit.py --root . --scorecard
+          c++ -std=c++17 -Wall -Wextra -Werror -Ixbox -I. \
+            xbox/ui/tests/test_ui_model.cpp -o /tmp/if2_model_tests
+          /tmp/if2_model_tests
+          c++ -std=c++17 -Wall -Wextra -Werror -I. -c xbox/ui/ui_d3d12.cpp -o /tmp/if2_ui_d3d12.o
+          c++ -std=c++17 -Wall -Wextra -Werror -I. -c xbox/if2_graphics.cpp -o /tmp/if2_graphics.o
+          c++ -std=c++17 -Wall -Wextra -Werror -I. -c xbox/dryrun_guest.cpp -o /tmp/if2_dryrun_guest.o
+          python3 -m py_compile scripts/test_xbox_round1.py scripts/xbox_preflight_audit.py xbox/ui/gen_theme_c.py xbox/Assets/generate_assets.py
+          git diff --check
+
+  uwp:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Preflight before compiling
+        shell: pwsh
+        run: |
+          python scripts/xbox_preflight_audit.py --root . --scorecard
+          if ($LASTEXITCODE -ne 0) { throw "Preflight failed" }
+
+      - name: Configure MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Discover Windows SDK, Store CRT, and runtime DLLs
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdkRoot = 'C:\Program Files (x86)\Windows Kits\10'
+          $sdk = Get-ChildItem (Join-Path $sdkRoot 'UnionMetadata') -Directory |
+            Where-Object { Test-Path (Join-Path $_.FullName 'Windows.winmd') } |
+            Sort-Object Name -Descending | Select-Object -First 1
+          if (-not $sdk) { throw 'No Windows SDK UnionMetadata version found' }
+          $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'No Visual Studio VC tools installation found' }
+          $toolset = Get-ChildItem (Join-Path $vs 'VC\Tools\MSVC') -Directory |
+            Sort-Object Name -Descending | Select-Object -First 1
+          $storeLib = Join-Path $toolset.FullName 'lib\x64\store'
+          if (-not (Test-Path $storeLib)) { throw "Store CRT library directory missing: $storeLib" }
+          $runtime = Join-Path $env:RUNNER_TEMP 'if2-runtime-dlls'
+          if (Test-Path $runtime) { Remove-Item -Recurse -Force $runtime }
+          New-Item -ItemType Directory -Path $runtime -Force | Out-Null
+          $wanted = @('vcruntime140_app.dll', 'vcruntime140_1_app.dll', 'msvcp140_app.dll')
+          $found = @{}
+          $redist = Join-Path $vs 'VC\Redist\MSVC'
+          # Prefer a loose x64 copy shipped by the selected MSVC toolset.
+          if (Test-Path $redist) {
+            foreach ($name in $wanted) {
+              $hit = Get-ChildItem -LiteralPath $redist -Recurse -File -Filter $name -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match '\\x64\\' -and $_.FullName -notmatch '\\x86\\' } |
+                Sort-Object @{ Expression = { if ($_.FullName -match 'onecore') { 0 } else { 1 } } }, FullName |
+                Select-Object -First 1
+              if ($hit) { $found[$name] = $hit.FullName }
+            }
+          }
+
+          # The App/Store CRT is also commonly stored only inside the SDK's
+          # zip-format VCLibs APPX or an installed Store framework package.
+          # Extract/search those sources instead of assuming loose DLLs exist.
+          $runtimeSources = @()
+          $extensionSdk = Join-Path $sdkRoot 'ExtensionSDKs'
+          if (Test-Path $extensionSdk) {
+            $runtimeSources += $extensionSdk
+            $vclibsPackages = @(Get-ChildItem -LiteralPath $extensionSdk -Recurse -File `
+              -Filter 'Microsoft.VCLibs.x64.14.00.appx' -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -notmatch 'Desktop' })
+            if ($vclibsPackages.Count -gt 0) {
+              $vclibsPackage = $vclibsPackages | Sort-Object FullName -Descending | Select-Object -First 1
+              $zip = Join-Path $env:RUNNER_TEMP 'if2-vclibs-x64.zip'
+              $extracted = Join-Path $env:RUNNER_TEMP 'if2-vclibs-x64'
+              if (Test-Path $extracted) { Remove-Item -Recurse -Force $extracted }
+              Copy-Item -LiteralPath $vclibsPackage.FullName -Destination $zip -Force
+              Expand-Archive -LiteralPath $zip -DestinationPath $extracted -Force
+              $runtimeSources += $extracted
+              Write-Host "VCLibs APPX source: $($vclibsPackage.FullName)"
+            }
+          }
+          $packages = @(Get-AppxPackage -AllUsers -Name 'Microsoft.VCLibs.140.00*' `
+            -ErrorAction SilentlyContinue | Where-Object Architecture -eq 'X64')
+          foreach ($package in $packages) {
+            if (Test-Path $package.InstallLocation) { $runtimeSources += $package.InstallLocation }
+          }
+          foreach ($name in ($wanted | Where-Object { -not $found.ContainsKey($_) })) {
+            foreach ($source in $runtimeSources) {
+              $hit = Get-ChildItem -LiteralPath $source -Recurse -File -Filter $name `
+                -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($hit) { $found[$name] = $hit.FullName; break }
+            }
+            if (-not $found.ContainsKey($name)) {
+              throw "Required Store CRT runtime not found: $name (searched: $($runtimeSources -join '; '))"
+            }
+          }
+          foreach ($name in $wanted) {
+            Copy-Item -LiteralPath $found[$name] -Destination (Join-Path $runtime $name)
+            Write-Host "Bundled $name from $($found[$name])"
+          }
+          "SDK_VERSION=$($sdk.Name)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "IF2_VC_STORE_LIBDIR=$storeLib" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "RUNTIME_DLL_DIR=$runtime" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Locate pinned C++/WinRT generator
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdkRoot = 'C:\Program Files (x86)\Windows Kits\10'
+          $existing = Get-ChildItem (Join-Path $sdkRoot 'bin') -Recurse -File -Filter cppwinrt.exe -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+          $root = Join-Path $env:RUNNER_TEMP 'if2-cppwinrt'
+          if ($existing) {
+            New-Item -ItemType Directory -Path (Join-Path $root 'build\native') -Force | Out-Null
+            Copy-Item $existing.FullName (Join-Path $root 'build\native\cppwinrt.exe')
+          } else {
+            $version = '2.0.240111.5'
+            $package = Join-Path $env:RUNNER_TEMP 'cppwinrt.nupkg'
+            $url = "https://api.nuget.org/v3-flatcontainer/microsoft.windows.cppwinrt/$version/microsoft.windows.cppwinrt.$version.nupkg"
+            curl.exe -fsSL --retry 3 -o $package $url
+            if ($LASTEXITCODE -ne 0) { throw 'C++/WinRT download failed' }
+            $zip = [System.IO.Path]::ChangeExtension($package, '.zip')
+            Move-Item $package $zip -Force
+            Expand-Archive $zip (Join-Path $env:RUNNER_TEMP 'if2-cppwinrt-package') -Force
+            $generator = Get-ChildItem (Join-Path $env:RUNNER_TEMP 'if2-cppwinrt-package') -Recurse -File -Filter cppwinrt.exe |
+              Select-Object -First 1
+            if (-not $generator) { throw 'cppwinrt.exe missing from pinned package' }
+            New-Item -ItemType Directory -Path (Join-Path $root 'build\native') -Force | Out-Null
+            Copy-Item $generator.FullName (Join-Path $root 'build\native\cppwinrt.exe')
+          }
+          "CPPWINRT_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Configure guest-free UWP target
+        shell: pwsh
+        run: |
+          cmake -S . -B build-uwp -G Ninja `
+            -DIF2_UWP_DRYRUN=ON `
+            -DCMAKE_SYSTEM_NAME=WindowsStore `
+            -DCMAKE_SYSTEM_VERSION=$env:SDK_VERSION `
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+            -DIF2_VC_STORE_LIBDIR=$env:IF2_VC_STORE_LIBDIR `
+            -DCPPWINRT_ROOT=$env:CPPWINRT_ROOT `
+            -DCMAKE_C_STANDARD_LIBRARIES=WindowsApp.lib `
+            -DCMAKE_CXX_STANDARD_LIBRARIES=WindowsApp.lib `
+            -DCMAKE_BUILD_TYPE=Release
+          if ($LASTEXITCODE -ne 0) { throw 'UWP configure failed' }
+
+      - name: Compile and link UWP dry-run
+        shell: pwsh
+        run: |
+          cmake --build build-uwp --config Release --parallel 2
+          if ($LASTEXITCODE -ne 0) { throw 'UWP compile/link failed' }
+
+      - name: Audit executable imports
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem build-uwp -Recurse -File -Filter InFamous2Recomp.exe | Select-Object -First 1
+          if (-not $exe) { throw 'Built executable not found' }
+          $log = Join-Path (Join-Path $PWD 'build-uwp') 'imports.txt'
+          dumpbin.exe /imports $exe.FullName | Out-File $log -Encoding ascii
+          if ($LASTEXITCODE -ne 0) { throw 'dumpbin failed' }
+          python scripts/xbox_preflight_audit.py --root . --dumpbin $log
+          if ($LASTEXITCODE -ne 0) { throw 'Desktop import audit failed' }
+
+      - name: Package unsigned AppContainer dry-run
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/xbox_package.ps1 -BuildDir build-uwp `
+            -OutputDir build-uwp/package -RuntimeDllDir $env:RUNTIME_DLL_DIR
+          if ($LASTEXITCODE -ne 0) { throw 'AppX packaging failed' }
+
+      - name: Upload unsigned dry-run artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: infamous2-xbox-round1-unsigned
+          path: |
+            build-uwp/package/InFamous2Recomp.appx
+            build-uwp/imports.txt
+          if-no-files-found: error

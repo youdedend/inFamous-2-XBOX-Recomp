@@ -1,0 +1,52 @@
+[cellPad] Init(max_connect=2)
+[cellPad] C:\src\ps3recomp\test_cellpad_host.ini: line 8: unknown controller setting "bogus_setting"
+[cellPad] keyboard/mouse input off (PAD_NO_KEYBOARD)
+[cellPad] window hotkeys (input.ini [hotkeys]; they never reach the game):
+[cellPad]   quick_save = F5; quick_load = F9; save slots 1-10 = Ctrl+F1..Ctrl+F10
+[cellPad]   load slots 1-10 = Ctrl+Shift+F1..Ctrl+Shift+F10; fullscreen = F11; show_fps = none; options = none
+[cellPad]   menu = none
+[padhost] physical controllers off (PAD_NO_HOST / controllers=0)
+[padhost] controllers (startup): 0 on pad ports -- physical controllers off (PAD_NO_HOST / controllers=0)
+[padhost] Controller: none on player 1 (port 0)
+[cellPad] SetPortSetting(port=0, setting=0x6)
+[cellPad] SetPortSetting(port=1, setting=0x6)
+[cellPad] GetData polling begins (port 0)
+[padhost] DualSense USB: firmware 00000000 (update 0.00, hw 00000000), vibration v1+v2
+[padhost] DualSense: no IMU calibration, motion uses nominal scales
+[padhost] port 0: DualSense connected (dualsense, USB 054C:0CE6)
+[padhost] controllers (hotplug): 1 on pad ports -- physical controllers off (PAD_NO_HOST / controllers=0)
+[padhost]   port 0   DualSense    USB 054C:0CE6  battery 55%   DualSense  [dualsense]
+[padhost] Controller: DualSense (USB) on player 1
+[ss-ui] notice (5000 ms): Controller: DualSense (USB) on player 1
+[padhost] DS3 via raw HID: pressure yes, motion yes, rumble/LEDs yes
+[padhost] port 1: DUALSHOCK 3 (raw HID) connected (ds3, USB 054C:0268)
+[padhost] controllers (hotplug): 2 on pad ports -- physical controllers off (PAD_NO_HOST / controllers=0)
+[padhost]   port 0   DualSense    USB 054C:0CE6  battery 55%   DualSense  [dualsense]
+[padhost]   port 1   DualShock 3  USB 054C:0268  battery 50%   DUALSHOCK 3 (raw HID)  [ds3]
+[padhost] Controller: DualSense (USB) on player 1
+[cellPad] system intercept ON: every port neutral, system_info = CELL_PAD_INFO_INTERCEPTED (the title may pause)
+[cellPad] PeriphGetInfo(max=2 now=2) -> STANDARD class
+[cellPad] system intercept off
+[cellPad] system intercept ON: every port neutral, flag not reported (pause_mode = off)
+[cellPad] system intercept off
+[padhost] port 0: DualSense disconnected (error 1167)
+[cellPad] PeriphGetInfo(max=2 now=2) -> STANDARD class
+[padhost] DualSense USB: firmware 00000000 (update 0.00, hw 00000000), vibration v1+v2
+[padhost] DualSense: no IMU calibration, motion uses nominal scales
+[padhost] port 0: DualSense connected (dualsense, USB 054C:0CE6)
+[cellPad] End()
+[cellPad] Init(max_connect=2)
+[padhost] controllers (hotplug): 2 on pad ports -- physical controllers off (PAD_NO_HOST / controllers=0)
+[padhost]   port 0   DualSense    USB 054C:0CE6  battery -     DualSense  [dualsense]
+[padhost]   port 1   DualShock 3  USB 054C:0268  battery 50%   DUALSHOCK 3 (raw HID)  [ds3]
+[padhost] Controller: DualSense (USB) on player 1
+[padhost] DualSense USB: firmware 00000000 (update 0.00, hw 00000000), vibration v1+v2
+[padhost] DualSense: no IMU calibration, motion uses nominal scales
+[padhost] port 2: DualSense connected (dualsense, USB 054C:0CE6)
+[cellPad] End()
+[cellPad] Init(max_connect=3)
+[padhost] port 2: DualSense disconnected (error 1167)
+[padhost] DualSense USB: firmware 00000000 (update 0.00, hw 00000000), vibration v1+v2
+[padhost] DualSense: no IMU calibration, motion uses nominal scales
+[padhost] port 2: DualSense connected (dualsense, USB 054C:0CE6)
+[padhost] port 2: DualSense disconnected (error 1167)

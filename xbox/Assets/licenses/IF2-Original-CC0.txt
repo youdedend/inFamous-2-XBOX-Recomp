@@ -1,0 +1,13 @@
+Original inFAMOUS 2 Recomp UI artwork and generator
+===================================================
+
+The procedural PNG and JPEG files in this directory, and generate_assets.py,
+are original works created for this repository. They contain no Sony,
+Sucker Punch, FromSoftware, or other third-party artwork.
+
+To the extent possible under law, the author has dedicated these original
+files to the public domain under CC0 1.0 Universal:
+https://creativecommons.org/publicdomain/zero/1.0/
+
+This notice does not relicense the bundled fonts or Kenney icons; their
+respective OFL and CC0 license files are included beside this notice.

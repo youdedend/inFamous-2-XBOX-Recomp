@@ -1,0 +1,73 @@
+#requires -Version 5.1
+param(
+    [Parameter(Mandatory=$true)][string]$BuildDir,
+    [string]$OutputDir = [System.IO.Path]::Combine($PSScriptRoot, '..', 'build-uwp', 'package'),
+    [string]$RuntimeDllDir = ''
+)
+
+$ErrorActionPreference = 'Stop'
+$root = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+$build = [System.IO.Path]::GetFullPath($BuildDir)
+$out = [System.IO.Path]::GetFullPath($OutputDir)
+$exe = Get-ChildItem -Path $build -Recurse -File -Filter 'InFamous2Recomp.exe' |
+    Select-Object -First 1
+if (-not $exe) { throw "InFamous2Recomp.exe was not found under $build" }
+$manifest = [System.IO.Path]::Combine($root, 'xbox', 'Package.appxmanifest')
+$assets = [System.IO.Path]::Combine($root, 'xbox', 'Assets')
+if (-not (Test-Path $manifest)) { throw "Missing $manifest" }
+if (-not (Test-Path $assets)) { throw "Missing $assets" }
+if (-not $RuntimeDllDir) {
+    throw 'RuntimeDllDir is required so the package includes the Store CRT App runtime DLLs'
+}
+if (-not (Test-Path $RuntimeDllDir)) { throw "Runtime DLL directory not found: $RuntimeDllDir" }
+$required = @('vcruntime140_app.dll', 'vcruntime140_1_app.dll', 'msvcp140_app.dll')
+foreach ($name in $required) {
+    if (-not (Test-Path (Join-Path $RuntimeDllDir $name))) {
+        throw "Required Store CRT runtime is missing: $(Join-Path $RuntimeDllDir $name)"
+    }
+}
+
+# Resolve an x64 SDK tool explicitly; a recursive SDK search can otherwise
+# select the x86 or ARM64 binary.  The developer-command-prompt PATH remains a
+# valid fallback for other Windows SDK layouts.
+$makeappxPath = $null
+$makeappxCommand = Get-Command makeappx.exe -CommandType Application -ErrorAction SilentlyContinue
+if ($makeappxCommand) { $makeappxPath = $makeappxCommand.Source }
+if (-not $makeappxPath) {
+    $sdkRoots = @($env:WindowsSdkDir, 'C:\Program Files (x86)\Windows Kits\10') |
+        Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+    foreach ($sdkRoot in $sdkRoots) {
+        $versions = Get-ChildItem (Join-Path $sdkRoot 'bin') -Directory -ErrorAction SilentlyContinue |
+            Sort-Object Name -Descending
+        foreach ($version in $versions) {
+            $candidate = Join-Path (Join-Path $version.FullName 'x64') 'makeappx.exe'
+            if (Test-Path $candidate) { $makeappxPath = $candidate; break }
+        }
+        if ($makeappxPath) { break }
+    }
+}
+if (-not $makeappxPath) {
+    throw 'x64 makeappx.exe is required; install the Windows SDK or run from a developer prompt'
+}
+
+$stage = Join-Path $out 'stage'
+if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+New-Item -ItemType Directory -Path $stage -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $stage 'Assets') -Force | Out-Null
+Copy-Item $exe.FullName (Join-Path $stage 'InFamous2Recomp.exe')
+# makeappx requires this exact filename in the package root.
+Copy-Item $manifest (Join-Path $stage 'AppxManifest.xml')
+# Do not package local Python cache files; retain licenses and provenance.
+Get-ChildItem $assets -Force |
+    Where-Object { $_.Name -ne '__pycache__' -and $_.Extension -ne '.pyc' } |
+    ForEach-Object { Copy-Item $_.FullName (Join-Path $stage 'Assets') -Recurse -Force }
+foreach ($name in $required) {
+    Copy-Item (Join-Path $RuntimeDllDir $name) (Join-Path $stage $name)
+}
+
+$package = Join-Path $out 'InFamous2Recomp.appx'
+& $makeappxPath pack /d $stage /p $package /ov
+if ($LASTEXITCODE -ne 0) { throw "makeappx failed with exit code $LASTEXITCODE" }
+Get-FileHash $package -Algorithm SHA256 | Format-List
+Write-Host "Unsigned Round 1 package: $package"
+Write-Host 'Sign with your own Dev Mode certificate before deployment; no key is bundled.'
