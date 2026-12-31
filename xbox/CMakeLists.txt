@@ -53,7 +53,7 @@ if(NOT _if2_sdk_root OR NOT EXISTS "${_if2_sdk_root}/UnionMetadata")
     set(_if2_sdk_root "C:/Program Files (x86)/Windows Kits/10")
 endif()
 set(_if2_sdk_version "")
-if(CMAKE_SYSTEM_VERSION AND
+if(CMAKE_SYSTEM_VERSION MATCHES "^10\\." AND
    EXISTS "${_if2_sdk_root}/UnionMetadata/${CMAKE_SYSTEM_VERSION}/Windows.winmd")
     set(_if2_sdk_version "${CMAKE_SYSTEM_VERSION}")
 else()

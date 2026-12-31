@@ -55,7 +55,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $sdkRoot = 'C:\Program Files (x86)\Windows Kits\10'
           $sdk = Get-ChildItem (Join-Path $sdkRoot 'UnionMetadata') -Directory |
-            Where-Object { Test-Path (Join-Path $_.FullName 'Windows.winmd') } |
+            Where-Object { $_.Name -match '^10\.' -and (Test-Path (Join-Path $_.FullName 'Windows.winmd')) } |
             Sort-Object Name -Descending | Select-Object -First 1
           if (-not $sdk) { throw 'No Windows SDK UnionMetadata version found' }
           $vswhere = 'C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
@@ -162,10 +162,10 @@ jobs:
             -DCMAKE_SYSTEM_NAME=WindowsStore `
             -DCMAKE_SYSTEM_VERSION=$env:SDK_VERSION `
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
-            -DIF2_VC_STORE_LIBDIR=$env:IF2_VC_STORE_LIBDIR `
-            -DCPPWINRT_ROOT=$env:CPPWINRT_ROOT `
-            -DCMAKE_C_STANDARD_LIBRARIES=WindowsApp.lib `
-            -DCMAKE_CXX_STANDARD_LIBRARIES=WindowsApp.lib `
+            "-DIF2_VC_STORE_LIBDIR=$env:IF2_VC_STORE_LIBDIR" `
+            "-DCPPWINRT_ROOT=$env:CPPWINRT_ROOT" `
+            "-DCMAKE_C_STANDARD_LIBRARIES=WindowsApp.lib" `
+            "-DCMAKE_CXX_STANDARD_LIBRARIES=WindowsApp.lib" `
             -DCMAKE_BUILD_TYPE=Release
           if ($LASTEXITCODE -ne 0) { throw 'UWP configure failed' }
 

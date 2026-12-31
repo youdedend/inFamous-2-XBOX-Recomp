@@ -31,20 +31,22 @@ foreach ($name in $required) {
 # select the x86 or ARM64 binary.  The developer-command-prompt PATH remains a
 # valid fallback for other Windows SDK layouts.
 $makeappxPath = $null
-$makeappxCommand = Get-Command makeappx.exe -CommandType Application -ErrorAction SilentlyContinue
-if ($makeappxCommand) { $makeappxPath = $makeappxCommand.Source }
-if (-not $makeappxPath) {
-    $sdkRoots = @($env:WindowsSdkDir, 'C:\Program Files (x86)\Windows Kits\10') |
-        Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
-    foreach ($sdkRoot in $sdkRoots) {
-        $versions = Get-ChildItem (Join-Path $sdkRoot 'bin') -Directory -ErrorAction SilentlyContinue |
-            Sort-Object Name -Descending
-        foreach ($version in $versions) {
-            $candidate = Join-Path (Join-Path $version.FullName 'x64') 'makeappx.exe'
-            if (Test-Path $candidate) { $makeappxPath = $candidate; break }
-        }
-        if ($makeappxPath) { break }
+# Prefer an explicit x64 SDK tool. PATH is only a fallback because a desktop
+# developer prompt can otherwise select an x86 or ARM64 makeappx.
+$sdkRoots = @($env:WindowsSdkDir, 'C:\Program Files (x86)\Windows Kits\10') |
+    Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+foreach ($sdkRoot in $sdkRoots) {
+    $versions = Get-ChildItem (Join-Path $sdkRoot 'bin') -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^10\.' } | Sort-Object Name -Descending
+    foreach ($version in $versions) {
+        $candidate = Join-Path (Join-Path $version.FullName 'x64') 'makeappx.exe'
+        if (Test-Path $candidate) { $makeappxPath = $candidate; break }
     }
+    if ($makeappxPath) { break }
+}
+if (-not $makeappxPath) {
+    $makeappxCommand = Get-Command makeappx.exe -CommandType Application -ErrorAction SilentlyContinue
+    if ($makeappxCommand) { $makeappxPath = $makeappxCommand.Source }
 }
 if (-not $makeappxPath) {
     throw 'x64 makeappx.exe is required; install the Windows SDK or run from a developer prompt'
