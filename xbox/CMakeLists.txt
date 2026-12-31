@@ -128,7 +128,8 @@ target_compile_definitions(InFamous2Recomp PRIVATE
     PS3RECOMP_UWP UNICODE _UNICODE IF2_UWP_DRYRUN=1
     _CRT_SECURE_NO_WARNINGS _CRT_SECURE_NO_DEPRECATE
     _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
-target_compile_options(InFamous2Recomp PRIVATE /W4 /EHsc /permissive-)
+target_compile_options(InFamous2Recomp PRIVATE
+    /W4 /EHsc /permissive- /arch:AVX2 -ffp-contract=off)
 target_link_directories(InFamous2Recomp BEFORE PRIVATE "${IF2_VC_STORE_LIBDIR}")
 target_link_libraries(InFamous2Recomp PRIVATE
     WindowsApp OneCore d3d12 dxgi d3d11 d2d1 dwrite windowscodecs)

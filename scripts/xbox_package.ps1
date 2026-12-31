@@ -67,9 +67,9 @@ foreach ($name in $required) {
     Copy-Item (Join-Path $RuntimeDllDir $name) (Join-Path $stage $name)
 }
 
-$package = Join-Path $out 'InFamous2Recomp.appx'
+$package = Join-Path $out 'InFamous2Xbox.msix'
 & $makeappxPath pack /d $stage /p $package /o
 if ($LASTEXITCODE -ne 0) { throw "makeappx failed with exit code $LASTEXITCODE" }
 Get-FileHash $package -Algorithm SHA256 | Format-List
-Write-Host "Unsigned Round 1 package: $package"
-Write-Host 'Sign with your own Dev Mode certificate before deployment; no key is bundled.'
+Write-Host "Unsigned MSIX package: $package"
+Write-Host 'CI signs this package with a runner-local certificate; no private key is bundled.'

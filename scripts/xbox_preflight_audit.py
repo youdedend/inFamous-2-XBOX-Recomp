@@ -124,20 +124,31 @@ def dumpbin_audit(path: Path) -> list[str]:
     if not path.is_file():
         return [f"dumpbin output not found: {path}"]
     text = path.read_text(encoding="utf-8", errors="ignore")
-    # /imports prints "DLL Name"; /dependents prints a plain dependency list.
-    # Accept both so the audit does not mistake a valid dumpbin report for an
-    # empty or failed one.
-    if not re.search(r"\.dll\b", text, re.I):
-        return [f"inconclusive dumpbin output: {path}"]
+    # dumpbin /dependents writes one dependency per line.  Parse complete
+    # lines rather than searching arbitrary text so an empty or truncated
+    # report cannot accidentally pass the gate.
+    if not re.search(r"image has the following dependencies\s*:", text, re.I):
+        return [f"inconclusive dumpbin /dependents output: {path}"]
+    dependencies = {
+        name.lower() for name in re.findall(
+            r"(?im)^\s*([A-Za-z0-9][A-Za-z0-9_.+-]*\.dll)\s*$", text)
+    }
+    if not dependencies:
+        return [f"inconclusive dumpbin /dependents output: {path}"]
     errors = []
-    if not re.search(r"VCRUNTIME140_APP\.dll", text, re.I):
+    forbidden = {
+        "user32.dll", "gdi32.dll", "winmm.dll", "dbghelp.dll", "avrt.dll",
+        "xinput1_4.dll", "ntdll.dll", "shell32.dll", "comdlg32.dll", "hid.dll",
+        "dinput8.dll", "mmdevapi.dll",
+    }
+    for name in sorted(dependencies & forbidden):
+        errors.append(f"forbidden desktop import: {name}")
+    if "vcruntime140_app.dll" not in dependencies:
         errors.append("Store CRT import VCRUNTIME140_APP.dll was not found")
-    for pattern, label in ((r"VCRUNTIME140\.dll", "desktop VCRUNTIME140.dll"),
-                           (r"VCRUNTIME140_1\.dll", "desktop VCRUNTIME140_1.dll"),
-                           (r"KERNEL32\.dll", "desktop KERNEL32.dll"),
-                           (r"MSVCP140\.dll", "desktop MSVCP140.dll")):
-        if re.search(pattern, text, re.I):
-            errors.append(f"forbidden import: {label}")
+    for name in sorted(dependencies):
+        if name in {"vcruntime140.dll", "vcruntime140_1.dll", "kernel32.dll",
+                    "msvcp140.dll", "msvcp140_1.dll"}:
+            errors.append(f"forbidden desktop CRT import: {name}")
     return errors
 
 

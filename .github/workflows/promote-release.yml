@@ -1,0 +1,78 @@
+name: Promote verified Xbox package
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: Release tag containing the signed MSIX, public CER, and SHA-256 manifest
+        required: true
+        default: xbox-dryrun
+        type: string
+      target_tag:
+        description: Destination release tag (must differ from the source tag)
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download and verify source assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+          TARGET_TAG: ${{ inputs.target_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$SOURCE_TAG" || -z "$TARGET_TAG" ]]; then
+            echo 'source_tag and target_tag are required' >&2
+            exit 1
+          fi
+          if [[ "$SOURCE_TAG" == "$TARGET_TAG" ]]; then
+            echo 'source_tag and target_tag must differ' >&2
+            exit 1
+          fi
+          if [[ ! "$SOURCE_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ||
+                ! "$TARGET_TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+            echo 'release tags contain unsupported characters' >&2
+            exit 1
+          fi
+          rm -rf source-release
+          mkdir -p source-release
+          for asset in InFamous2Xbox.msix InFamous2Xbox.cer InFamous2Xbox.sha256; do
+            gh release download "$SOURCE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$asset" --dir source-release
+            test -s "source-release/$asset"
+          done
+          (cd source-release && sha256sum -c InFamous2Xbox.sha256)
+          openssl x509 -inform DER -in source-release/InFamous2Xbox.cer \
+            -noout -subject -nameopt RFC2253 |
+            grep -E 'subject=.*CN[ =]+InFamous2Xbox'
+          python3 -m zipfile -t source-release/InFamous2Xbox.msix
+
+      - name: Create or update target release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_TAG: ${{ inputs.source_tag }}
+          TARGET_TAG: ${{ inputs.target_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          notes="Promoted from $SOURCE_TAG after SHA-256 and package integrity verification."
+          assets=(
+            source-release/InFamous2Xbox.msix
+            source-release/InFamous2Xbox.cer
+            source-release/InFamous2Xbox.sha256
+          )
+          if gh release view "$TARGET_TAG" >/dev/null 2>&1; then
+            gh release edit "$TARGET_TAG" --draft=false --title "$TARGET_TAG" --notes "$notes"
+            gh release upload "$TARGET_TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TARGET_TAG" "${assets[@]}" --title "$TARGET_TAG" \
+              --notes "$notes" --target "${{ github.sha }}"
+          fi
+          gh release view "$TARGET_TAG" --json tagName,isPrerelease,url,assets

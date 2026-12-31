@@ -155,6 +155,20 @@ jobs:
           }
           "CPPWINRT_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Locate clang-cl
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $clang = Get-Command clang-cl.exe -CommandType Application -ErrorAction SilentlyContinue
+          if (-not $clang) {
+            $llvmClang = Get-ChildItem 'C:\Program Files\LLVM\bin' -Filter clang-cl.exe -File -ErrorAction SilentlyContinue |
+              Select-Object -First 1
+            if ($llvmClang) { $clang = Get-Command $llvmClang.FullName }
+          }
+          if (-not $clang) { throw 'clang-cl.exe was not found on windows-latest' }
+          Add-Content $env:GITHUB_PATH (Split-Path $clang.Source -Parent)
+          "clang-cl: $($clang.Source)"
+
       - name: Configure guest-free UWP target
         shell: pwsh
         run: |
@@ -164,7 +178,9 @@ jobs:
             -DCMAKE_SYSTEM_VERSION=$env:SDK_VERSION `
             "-DIF2_WINDOWS_SDK_ROOT=$sdkRoot" `
             "-DIF2_WINDOWS_SDK_VERSION=$env:SDK_VERSION" `
-            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl `
+            "-DCMAKE_C_FLAGS=--target=x86_64-pc-windows-msvc" `
+            "-DCMAKE_CXX_FLAGS=--target=x86_64-pc-windows-msvc" `
             "-DIF2_VC_STORE_LIBDIR=$env:IF2_VC_STORE_LIBDIR" `
             "-DCPPWINRT_ROOT=$env:CPPWINRT_ROOT" `
             "-DCMAKE_C_STANDARD_LIBRARIES=WindowsApp.lib" `
@@ -184,8 +200,10 @@ jobs:
           $exe = Get-ChildItem build-uwp -Recurse -File -Filter InFamous2Recomp.exe | Select-Object -First 1
           if (-not $exe) { throw 'Built executable not found' }
           $log = Join-Path (Join-Path $PWD 'build-uwp') 'imports.txt'
-          dumpbin.exe /dependents $exe.FullName | Out-File $log -Encoding ascii
-          if ($LASTEXITCODE -ne 0) { throw 'dumpbin failed' }
+          & dumpbin.exe /dependents $exe.FullName | Out-File $log -Encoding ascii
+          $dumpbinExit = $LASTEXITCODE
+          if ($dumpbinExit -ne 0) { throw "dumpbin failed (exit $dumpbinExit)" }
+          Get-Content -LiteralPath $log | ForEach-Object { Write-Host $_ }
           python scripts/xbox_preflight_audit.py --root . --dumpbin $log
           $importAuditExit = $LASTEXITCODE
           if ($importAuditExit -ne 0) {
@@ -193,18 +211,101 @@ jobs:
             throw "Desktop import audit failed (exit $importAuditExit)"
           }
 
-      - name: Package unsigned AppContainer dry-run
+      - name: Package unsigned MSIX
         shell: pwsh
         run: |
           pwsh -NoProfile -File scripts/xbox_package.ps1 -BuildDir build-uwp `
             -OutputDir build-uwp/package -RuntimeDllDir $env:RUNTIME_DLL_DIR
-          if ($LASTEXITCODE -ne 0) { throw 'AppX packaging failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'MSIX packaging failed' }
 
-      - name: Upload unsigned dry-run artifact
+      - name: Sign MSIX and export public certificate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packageDir = Join-Path $PWD 'build-uwp/package'
+          $package = Join-Path $packageDir 'InFamous2Xbox.msix'
+          if (-not (Test-Path $package)) { throw "Packaged MSIX not found: $package" }
+          $signingDir = Join-Path $env:RUNNER_TEMP 'if2-signing'
+          if (Test-Path $signingDir) { Remove-Item -Recurse -Force $signingDir }
+          New-Item -ItemType Directory -Path $signingDir -Force | Out-Null
+          $cert = New-SelfSignedCertificate `
+            -Subject 'CN=InFamous2Xbox' `
+            -Type CodeSigningCert `
+            -CertStoreLocation 'Cert:\CurrentUser\My' `
+            -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
+            -KeyUsage DigitalSignature `
+            -NotAfter ((Get-Date).AddYears(1))
+          if ($cert.Subject -ne 'CN=InFamous2Xbox') { throw 'Unexpected signing certificate subject' }
+          $publicCert = Join-Path $packageDir 'InFamous2Xbox.cer'
+          Export-Certificate -Cert $cert -FilePath $publicCert -Type CERT
+          $signtool = Get-Command signtool.exe -CommandType Application -ErrorAction SilentlyContinue
+          if (-not $signtool) { throw 'signtool.exe was not found' }
+          $signtoolPath = $signtool.Source
+          & $signtoolPath sign /s My /n $cert.Subject /fd SHA256 /d 'inFAMOUS 2 Xbox dry-run' $package
+          $signExit = $LASTEXITCODE
+          if ($signExit -ne 0) { throw "signtool signing failed (exit $signExit)" }
+          & $signtoolPath verify /v $package
+          $verifyExit = $LASTEXITCODE
+          if ($verifyExit -ne 0) { throw "signtool verification failed (exit $verifyExit)" }
+          $msixHash = (Get-FileHash $package -Algorithm SHA256).Hash.ToLowerInvariant()
+          $cerHash = (Get-FileHash $publicCert -Algorithm SHA256).Hash.ToLowerInvariant()
+          $hashFile = Join-Path $packageDir 'InFamous2Xbox.sha256'
+          @(
+            "$msixHash  InFamous2Xbox.msix"
+            "$cerHash  InFamous2Xbox.cer"
+          ) | Set-Content -LiteralPath $hashFile -Encoding ascii
+          Get-Content -LiteralPath $hashFile
+
+      - name: Upload signed dry-run artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: infamous2-xbox-round1-unsigned
+          name: infamous2-xbox-signed
           path: |
-            build-uwp/package/InFamous2Recomp.appx
+            build-uwp/package/InFamous2Xbox.msix
+            build-uwp/package/InFamous2Xbox.cer
+            build-uwp/package/InFamous2Xbox.sha256
             build-uwp/imports.txt
           if-no-files-found: error
+          retention-days: 7
+
+  publish-dryrun-prerelease:
+    if: github.event_name == 'push'
+    needs: [host, uwp]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download signed package
+        uses: actions/download-artifact@v4
+        with:
+          name: infamous2-xbox-signed
+          path: release-artifacts
+      - name: Verify package and certificate hashes
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          for name in InFamous2Xbox.msix InFamous2Xbox.cer InFamous2Xbox.sha256; do
+            source_file="$(find release-artifacts -type f -name "$name" -print -quit)"
+            test -n "$source_file"
+            cp "$source_file" "release/$name"
+          done
+          (cd release && sha256sum -c InFamous2Xbox.sha256)
+          openssl x509 -inform DER -in release/InFamous2Xbox.cer -noout -subject -nameopt RFC2253 |
+            grep -E 'subject=.*CN[ =]+InFamous2Xbox'
+      - name: Publish rolling xbox-dryrun prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag=xbox-dryrun
+          notes="Signed Xbox dry-run package from ${{ github.sha }}."
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --prerelease --title "Xbox dry-run (rolling)" --notes "$notes"
+            gh release upload "$tag" release/InFamous2Xbox.msix release/InFamous2Xbox.cer release/InFamous2Xbox.sha256 --clobber
+          else
+            gh release create "$tag" release/InFamous2Xbox.msix release/InFamous2Xbox.cer release/InFamous2Xbox.sha256 --prerelease --title "Xbox dry-run (rolling)" --notes "$notes" --target "${{ github.sha }}"
+          fi
+          gh release view "$tag" --json tagName,isPrerelease,url,assets
