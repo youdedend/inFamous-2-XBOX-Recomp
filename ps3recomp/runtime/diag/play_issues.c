@@ -252,10 +252,14 @@ static void ctx_text(char* out, size_t n, long sig, double sig_t, double t, int 
 
 static int window_is_ours(void)
 {
+#ifdef PS3RECOMP_UWP
+    return 1;
+#else
     HWND f = GetForegroundWindow();
     DWORD pid = 0;
     if (f) GetWindowThreadProcessId(f, &pid);
     return pid == GetCurrentProcessId();
+#endif
 }
 
 /* ------------------------------------------------------------------ the render thread */
