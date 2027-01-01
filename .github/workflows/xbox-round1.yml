@@ -287,7 +287,12 @@ jobs:
                 $signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
               throw 'The MSIX signer does not match the ephemeral certificate'
             }
-            if ($signature.Status -eq 'NotTrusted') {
+            $statusMessage = ([string]$signature.StatusMessage).ToLowerInvariant()
+            $expectedUntrustedRoot = $signature.Status -eq 'NotTrusted' -or
+              ($signature.Status -eq 'UnknownError' -and
+               $statusMessage.Contains('root certificate') -and
+               $statusMessage.Contains('not trusted by the trust provider'))
+            if ($expectedUntrustedRoot) {
               Write-Host 'MSIX signature is present; the ephemeral self-signed publisher is not publicly trusted (expected).'
             } elseif ($signature.Status -ne 'Valid') {
               throw "MSIX signature verification failed: $($signature.Status) $($signature.StatusMessage)"
