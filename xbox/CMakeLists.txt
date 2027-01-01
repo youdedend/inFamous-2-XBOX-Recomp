@@ -13,7 +13,7 @@ endif()
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
@@ -126,8 +126,7 @@ target_include_directories(InFamous2Recomp PRIVATE
     "${_if2_sdk_root}/Include/${_if2_sdk_version}/winrt")
 target_compile_definitions(InFamous2Recomp PRIVATE
     PS3RECOMP_UWP UNICODE _UNICODE IF2_UWP_DRYRUN=1
-    _CRT_SECURE_NO_WARNINGS _CRT_SECURE_NO_DEPRECATE
-    _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS)
+    _CRT_SECURE_NO_WARNINGS _CRT_SECURE_NO_DEPRECATE)
 target_compile_options(InFamous2Recomp PRIVATE
     /W4 /EHsc /permissive- /arch:AVX2 /clang:-ffp-contract=off)
 target_link_directories(InFamous2Recomp BEFORE PRIVATE "${IF2_VC_STORE_LIBDIR}")
