@@ -146,6 +146,35 @@ bool ReadBytes(std::wstring const& path, std::vector<uint8_t>& output, size_t ca
     return ok;
 }
 
+bool ReadPrefix(std::wstring const& path, std::vector<uint8_t>& output, size_t maxBytes) {
+    output.clear();
+    CREATEFILE2_EXTENDED_PARAMETERS params{};
+    params.dwSize = sizeof params;
+    params.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+    HANDLE file = CreateFile2FromAppW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, &params);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER length{};
+    bool ok = GetFileSizeEx(file, &length) != 0 && length.QuadPart >= 0;
+    if (ok) {
+        const size_t want = (size_t)std::min<uint64_t>((uint64_t)length.QuadPart, (uint64_t)maxBytes);
+        output.resize(want);
+        size_t at = 0;
+        while (at < output.size()) {
+            DWORD got = 0;
+            const DWORD chunk = (DWORD)std::min<size_t>(output.size() - at, 0x40000000u);
+            if (!ReadFile(file, output.data() + at, chunk, &got, nullptr) || got == 0) {
+                ok = false;
+                break;
+            }
+            at += got;
+        }
+    }
+    CloseHandle(file);
+    if (!ok) output.clear();
+    return ok;
+}
+
 bool ReadText(std::wstring const& path, std::string& output, size_t cap = 4 * 1024 * 1024) {
     std::vector<uint8_t> bytes;
     if (!ReadBytes(path, bytes, cap)) return false;
@@ -183,7 +212,7 @@ std::string ReadIsoTitleId(std::string const& isoPath) {
 bool HasValidPpu64ElfMagic(std::string const& path) {
     if (path.empty()) return false;
     std::vector<uint8_t> magic;
-    if (!ReadBytes(Widen(path), magic, 20)) return false;
+    if (!ReadPrefix(Widen(path), magic, 20)) return false;
     return xbox::ui::ClassifyMagic(magic.data(), magic.size()) == xbox::ui::EbootVerdict::ValidElf;
 }
 
@@ -231,6 +260,9 @@ std::string ResolveLaunchEbootPath(xbox::ui::ScanResult const& scan,
     }
     for (auto const& c : candidates) {
         if (HasValidPpu64ElfMagic(c)) return c;
+    }
+    for (auto const& c : candidates) {
+        if2_boot_log_write(("Launch: EBOOT.elf candidate rejected: " + c).c_str());
     }
     return {};
 }
@@ -718,7 +750,7 @@ private:
 
         for (auto const& path : xbox::ui::ResolveEbootPathsForFolder(root)) {
             std::vector<uint8_t> magic;
-            if (!ReadBytes(Widen(path), magic, 20)) continue;
+            if (!ReadPrefix(Widen(path), magic, 20)) continue;
             xbox::ui::EbootCandidate candidate;
             candidate.path = path;
             candidate.storageRoot = xbox::ui::NormalizeFolderPath(root);
@@ -847,7 +879,7 @@ private:
         xbox::ui::FolderStatus status;
         for (auto const& candidate : xbox::ui::ResolveEbootPathsForFolder(path)) {
             std::vector<uint8_t> magic;
-            if (!ReadBytes(Widen(candidate), magic, 20)) continue;
+            if (!ReadPrefix(Widen(candidate), magic, 20)) continue;
             const auto verdict = xbox::ui::ClassifyMagic(magic.data(), magic.size());
             if (verdict == xbox::ui::EbootVerdict::ValidElf) { status.verdict = xbox::ui::FolderVerdict::ValidElf; status.imagePath = candidate; break; }
             if (verdict == xbox::ui::EbootVerdict::EncryptedSelf) { status.verdict = xbox::ui::FolderVerdict::EncryptedSelf; status.imagePath = candidate; break; }
