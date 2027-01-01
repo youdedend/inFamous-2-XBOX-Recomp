@@ -240,7 +240,7 @@ void cellPad_host_set_menu_combo(unsigned buttons, unsigned hold_ms);
 int  cellPad_host_mouse_release(void);
 void cellPad_host_mouse_capture(void* hwnd);
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 /* Internal: keyboard + mouse input (cellPad.c, mapping in pad_kbm.h).
  * The presenting backend calls cellPad_host_window_created() once its window
  * exists (loads the bindings and starts the raw mouse input thread; call it

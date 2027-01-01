@@ -185,12 +185,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root_pos", nargs="?", type=Path)
     parser.add_argument("--root", type=Path)
+    parser.add_argument("--manifest", type=Path, default=Path("xbox/Package.appxmanifest"),
+                        help="AppX manifest path, relative to --root unless absolute")
     parser.add_argument("--scorecard", action="store_true")
     parser.add_argument("--dumpbin", type=Path, help="optional dumpbin /dependents output")
     args = parser.parse_args()
     root = (args.root or args.root_pos or Path(__file__).resolve().parents[1]).resolve()
+    manifest = args.manifest if args.manifest.is_absolute() else root / args.manifest
     errors, warnings = audit_sources(root)
-    errors += audit_manifest(root / "xbox/Package.appxmanifest")
+    errors += audit_manifest(manifest)
     errors += host_audit(root)
     if args.dumpbin:
         errors += dumpbin_audit(args.dumpbin)

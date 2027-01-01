@@ -31,7 +31,7 @@ cmake -S . -B build-uwp -G Ninja ^
 cmake --build build-uwp --config Release
 ```
 
-`CPPWINRT_ROOT` must contain `build/native/cppwinrt.exe`. CI locates an SDK-provided generator or fetches the pinned `Microsoft.Windows.CppWinRT` package. The target does not read `generated/ppu`, `src/`, or `ps3recomp` to build the dry-run.
+`CPPWINRT_ROOT` must contain `build/native/cppwinrt.exe`. CI locates an SDK-provided generator or fetches the pinned `Microsoft.Windows.CppWinRT` package. The target does not compile or link `generated/ppu`, `src/`, `ps3recomp_runtime`, `cellAudio.c`, or `cellPad.c`; it uses only host-side input headers/adapters and a no-op audio lifecycle stub for the dry-run.
 
 Discover the Store CRT and its three App runtime DLLs (`vcruntime140_app.dll`, `vcruntime140_1_app.dll`, and `msvcp140_app.dll`), then package without signing:
 

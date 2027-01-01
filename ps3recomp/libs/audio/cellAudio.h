@@ -2,7 +2,7 @@
  * ps3recomp - cellAudio HLE
  *
  * Audio output: port management, mixing thread, event notification.
- * Backend: WASAPI on Windows, SDL2 audio elsewhere.
+ * Backend: WASAPI on desktop Windows, XAudio2 on Xbox UWP, SDL2 elsewhere.
  */
 
 #ifndef PS3RECOMP_CELL_AUDIO_H
@@ -114,6 +114,14 @@ s32 cellAudioSetPersonalDevice(s32 iPersonalStream, s32 iDevice);
 
 /* NID: 0x28BC1409 */
 s32 cellAudioUnsetPersonalDevice(s32 iPersonalStream);
+
+/* Xbox host lifecycle and the real-device dry-run probe.  These are host
+ * hooks, not guest NIDs; the other backends intentionally keep them as no-ops. */
+void cellAudio_host_suspend(void);
+void cellAudio_host_resume(void);
+#ifdef PS3RECOMP_UWP
+int cellAudioHardwareDryRun(void);
+#endif
 
 #ifdef __cplusplus
 }

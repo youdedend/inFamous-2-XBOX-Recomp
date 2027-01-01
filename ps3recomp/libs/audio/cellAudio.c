@@ -12,6 +12,13 @@
  * Define PS3RECOMP_AUDIO_USE_SDL2 to force SDL2 backend on Windows.
  */
 
+/* Select the App-family SDK declarations before the first windows.h include.
+ * Without this, xaudio2.h can provide a desktop LoadLibrary-based inline
+ * fallback instead of the direct XAudio2 import required by AppContainer. */
+#if defined(PS3RECOMP_UWP) && defined(_WIN32) && !defined(WINAPI_FAMILY)
+#define WINAPI_FAMILY WINAPI_FAMILY_APP
+#endif
+
 #include "../../runtime/memory/vm.h"   /* vm_commit */
 #include "cellAudio.h"
 #include "../../runtime/ppu/ppu_memory.h"   /* vm_base, vm_read64, vm_write32 */
@@ -20,6 +27,7 @@
 #include "../../runtime/platform/guest_clock.h"   /* the one guest clock (save states M4c) */
 #include "../../include/ps3emu/options.h"      /* master volume / mute in the background */
 #include "../../runtime/platform/host_placement.h"   /* the mixer runs on every core (HOST_PLACEMENT) */
+#include "../../include/ps3emu/boot_log.h"   /* direct Xbox diagnostics */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -42,12 +50,21 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
 #if defined(PS3RECOMP_AUDIO_USE_SDL2)
   #define AUDIO_BACKEND_SDL2    1
   #define AUDIO_BACKEND_WASAPI  0
+  #define AUDIO_BACKEND_XAUDIO2 0
+#elif defined(PS3RECOMP_UWP)
+  /* WASAPI device enumeration is desktop-only.  The SDK XAudio2 import is
+   * the AppContainer-supported sink for the Xbox UWP build. */
+  #define AUDIO_BACKEND_SDL2    0
+  #define AUDIO_BACKEND_WASAPI  0
+  #define AUDIO_BACKEND_XAUDIO2 1
 #elif defined(_WIN32)
   #define AUDIO_BACKEND_SDL2    0
   #define AUDIO_BACKEND_WASAPI  1
+  #define AUDIO_BACKEND_XAUDIO2 0
 #else
   #define AUDIO_BACKEND_SDL2    1
   #define AUDIO_BACKEND_WASAPI  0
+  #define AUDIO_BACKEND_XAUDIO2 0
 #endif
 
 #if AUDIO_BACKEND_WASAPI
@@ -433,6 +450,488 @@ static void audio_backend_restart(void)
 
 
 #endif /* AUDIO_BACKEND_WASAPI */
+
+#if AUDIO_BACKEND_XAUDIO2
+/*
+ * XAudio2 backend -- the UWP / Xbox sink.
+ *
+ * Same six-function contract as the WASAPI one above (init, shutdown, submit,
+ * room, wait, queued_samples), over xaudio2.h's COM objects. XAudio2 is
+ * AppContainer-legal and ships on the console; WASAPI's device enumeration is
+ * not, which is the whole reason this branch exists.
+ *
+ * Pacing is source-voice buffers, not a device event: each submit hands
+ * XAudio2 one buffer of CELL_AUDIO_BLOCK_SAMPLES stereo frames, OnBufferEnd
+ * counts it back, and room() is "how many buffer slots are free". A small ring
+ * of buffers means a submit never blocks the mixing thread on the audio device,
+ * and the count of in-flight buffers is exactly what the device has not
+ * consumed yet, which is what `room` and `queued_samples` are asked for.
+ */
+#include <xaudio2.h>
+#ifdef _WIN32
+#include <objbase.h>
+#endif
+#ifndef AudioCategory_GameEffects
+#define AudioCategory_GameEffects 6
+#endif
+#if defined(PS3RECOMP_UWP) && defined(_WIN32)
+#  if !defined(WINAPI_FAMILY) || !defined(WINAPI_FAMILY_APP) || \
+      WINAPI_FAMILY != WINAPI_FAMILY_APP
+#    error "Xbox audio requires the SDK App-family XAudio2Create import, not the desktop loader"
+#  endif
+#endif
+
+/* Capture the returned HRESULT once; never replace it with GetLastError(). */
+static void xa_log_result(const char* operation, HRESULT hr, const void* object)
+{
+#ifdef PS3RECOMP_UWP
+    ds_boot_log_c("[cellAudio] %s hr=0x%08X object=%p", operation, (unsigned int)hr, object);
+#else
+    printf("[cellAudio] %s hr=0x%08X object=%p\n", operation, (unsigned int)hr, object);
+#endif
+}
+
+#define XA_NUM_BUFFERS 16  /* 16 * 256 frames @ 48 kHz = ~85 ms of slack */
+
+static IXAudio2*              s_xa = NULL;
+static IXAudio2MasteringVoice* s_xa_master = NULL;
+static IXAudio2SourceVoice*   s_xa_source = NULL;
+static volatile LONG          s_xa_busy = 0;   /* submitted buffers not yet done */
+static SRWLOCK                s_xa_engine_lock = SRWLOCK_INIT;
+static SRWLOCK                s_xa_state_lock = SRWLOCK_INIT;
+static int                    s_xa_engine_stopped = 0;
+static int                    s_xa_stream_stopped = 0;
+
+/* XAudio2 does not copy pAudioData.  A slot stays owned until OnBufferEnd.
+ * pContext carries both the slot and a per-submission generation.  A callback
+ * from a flushed/destroyed buffer therefore cannot release a newer buffer
+ * which happens to reuse the same staging slot. */
+#define XA_TOKEN_SLOT_MASK 0xFFu
+#define XA_TOKEN_SEQUENCE_MASK 0x003FFFFFFFFFFFFFULL
+static float s_xa_stage[XA_NUM_BUFFERS][CELL_AUDIO_BLOCK_SAMPLES * 2];
+static volatile LONG64 s_xa_stage_token[XA_NUM_BUFFERS]; /* 0 free, otherwise token */
+static LONG64 s_xa_token_sequence; /* changed only while s_xa_state_lock is held */
+static volatile LONG s_xa_stage_next = 0;
+
+static LONG64 xa_next_token(int slot)
+{
+    s_xa_token_sequence = (s_xa_token_sequence + 1) & XA_TOKEN_SEQUENCE_MASK;
+    if (!s_xa_token_sequence) s_xa_token_sequence = 1;
+    return (s_xa_token_sequence << 8) | (LONG64)(slot + 1);
+}
+
+static void __stdcall xa_on_buffer_end(IXAudio2VoiceCallback* cb, void* ctx)
+{
+    (void)cb;
+    const uintptr_t raw = (uintptr_t)ctx;
+    const unsigned slot_code = (unsigned)(raw & XA_TOKEN_SLOT_MASK);
+    if (slot_code == 0 || slot_code > XA_NUM_BUFFERS) return;
+    const int slot = (int)slot_code - 1;
+    const LONG64 token = (LONG64)raw;
+    /* XAudio2 callbacks must not take a lock.  The generation compare is the
+     * ownership transfer; a stale or duplicate callback is a no-op. */
+    if (InterlockedCompareExchange64(&s_xa_stage_token[slot], 0, token) == token)
+        InterlockedDecrement(&s_xa_busy);
+}
+
+/* Every callback slot must be callable.  Keep callback work bounded. */
+static volatile LONG s_xa_voice_error = 0;
+
+/* IXAudio2 is the COM interface; source/mastering voices are not COM
+ * interfaces.  Initialize COM for the calling thread around engine creation,
+ * release, and StartEngine/StopEngine.  Each successful call, including
+ * S_FALSE, is balanced on that same thread. */
+static int xa_com_enter(HRESULT* hr)
+{
+    *hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    return SUCCEEDED(*hr);
+}
+static void xa_com_leave(HRESULT hr)
+{
+    if (SUCCEEDED(hr)) CoUninitialize();
+}
+
+static void __stdcall xa_on_pass_start(IXAudio2VoiceCallback* cb, UINT32 bytes)
+{ (void)cb; (void)bytes; }
+static void __stdcall xa_on_pass_end(IXAudio2VoiceCallback* cb) { (void)cb; }
+static void __stdcall xa_on_context(IXAudio2VoiceCallback* cb, void* ctx)
+{ (void)cb; (void)ctx; }
+static void __stdcall xa_on_voice_error(IXAudio2VoiceCallback* cb, void* ctx, HRESULT hr)
+{ (void)cb; (void)ctx; InterlockedExchange(&s_xa_voice_error, (LONG)hr); }
+
+static struct IXAudio2VoiceCallbackVtbl s_xa_cb_vtbl;
+static IXAudio2VoiceCallback s_xa_cb;
+
+static void xa_init_callback(void)
+{
+    s_xa_cb_vtbl.OnVoiceProcessingPassStart = xa_on_pass_start;
+    s_xa_cb_vtbl.OnVoiceProcessingPassEnd = xa_on_pass_end;
+    s_xa_cb_vtbl.OnStreamEnd = xa_on_pass_end;
+    s_xa_cb_vtbl.OnBufferStart = xa_on_context;
+    s_xa_cb_vtbl.OnBufferEnd = xa_on_buffer_end;
+    s_xa_cb_vtbl.OnLoopEnd = xa_on_context;
+    s_xa_cb_vtbl.OnVoiceError = xa_on_voice_error;
+    s_xa_cb.lpVtbl = &s_xa_cb_vtbl;
+}
+
+/* s_xa_state_lock is held.  Do not rewind the token sequence: a callback
+ * already in flight must not become valid again after a reset. */
+static void xa_reset_state_locked(void)
+{
+    for (int i = 0; i < XA_NUM_BUFFERS; ++i)
+        InterlockedExchange64(&s_xa_stage_token[i], 0);
+    InterlockedExchange(&s_xa_busy, 0);
+    InterlockedExchange(&s_xa_stage_next, 0);
+}
+
+static void xa_reset_state(void)
+{
+    AcquireSRWLockExclusive(&s_xa_state_lock);
+    xa_reset_state_locked();
+    ReleaseSRWLockExclusive(&s_xa_state_lock);
+}
+
+/* Caller holds the engine lock, including on every partial-init failure. */
+static void xa_release_locked(void)
+{
+    if (s_xa_source) {
+        IXAudio2SourceVoice_Stop(s_xa_source, 0, XAUDIO2_COMMIT_NOW);
+        IXAudio2SourceVoice_DestroyVoice(s_xa_source);
+        s_xa_source = NULL;
+    }
+    if (s_xa_master) { IXAudio2MasteringVoice_DestroyVoice(s_xa_master); s_xa_master = NULL; }
+    if (s_xa) { IXAudio2_Release(s_xa); s_xa = NULL; }
+    xa_reset_state();
+    s_xa_engine_stopped = 0;
+    s_xa_stream_stopped = 0;
+}
+
+static int audio_backend_init(void)
+{
+    HRESULT hr;
+    HRESULT com_hr;
+    if (!xa_com_enter(&com_hr)) {
+        xa_log_result("CoInitializeEx XAudio2 init", com_hr, NULL);
+        return -1;
+    }
+    AcquireSRWLockExclusive(&s_xa_engine_lock);
+    if (s_xa && s_xa_master && s_xa_source) {
+        ReleaseSRWLockExclusive(&s_xa_engine_lock);
+        xa_com_leave(com_hr);
+        return 0;
+    }
+    xa_release_locked();
+    xa_init_callback();
+    InterlockedExchange(&s_xa_voice_error, 0);
+    hr = XAudio2Create(&s_xa, 0, XAUDIO2_DEFAULT_PROCESSOR);
+    xa_log_result("XAudio2Create [SDK import]", hr, s_xa);
+    if (FAILED(hr) || !s_xa) goto fail;
+    hr = IXAudio2_CreateMasteringVoice(s_xa, &s_xa_master, 2, CELL_AUDIO_SAMPLE_RATE,
+                                       0, NULL, NULL, AudioCategory_GameEffects);
+    xa_log_result("CreateMasteringVoice", hr, s_xa_master);
+    if (FAILED(hr) || !s_xa_master) goto fail;
+
+    WAVEFORMATEX wfx;
+    memset(&wfx, 0, sizeof wfx);
+    wfx.wFormatTag = WAVE_FORMAT_IEEE_FLOAT;
+    wfx.nChannels = 2;
+    wfx.nSamplesPerSec = CELL_AUDIO_SAMPLE_RATE;
+    wfx.wBitsPerSample = 32;
+    wfx.nBlockAlign = (WORD)(wfx.nChannels * wfx.wBitsPerSample / 8);
+    wfx.nAvgBytesPerSec = wfx.nSamplesPerSec * wfx.nBlockAlign;
+
+    hr = IXAudio2_CreateSourceVoice(s_xa, &s_xa_source, &wfx, 0,
+                                    XAUDIO2_DEFAULT_FREQ_RATIO, &s_xa_cb, NULL, NULL);
+    xa_log_result("CreateSourceVoice", hr, s_xa_source);
+    if (FAILED(hr) || !s_xa_source) goto fail;
+    hr = IXAudio2SourceVoice_Start(s_xa_source, 0, XAUDIO2_COMMIT_NOW);
+    xa_log_result("SourceVoice Start", hr, s_xa_source);
+    if (FAILED(hr)) goto fail;
+    s_xa_engine_stopped = 0;
+    s_xa_stream_stopped = 0;
+    ReleaseSRWLockExclusive(&s_xa_engine_lock);
+    xa_com_leave(com_hr);
+    printf("[cellAudio] XAudio2: 2ch %d Hz float32, %d buffers\n",
+           CELL_AUDIO_SAMPLE_RATE, XA_NUM_BUFFERS);
+    return 0;
+fail:
+    xa_release_locked();
+    ReleaseSRWLockExclusive(&s_xa_engine_lock);
+    xa_com_leave(com_hr);
+    return -1;
+}
+
+static void audio_backend_shutdown(void)
+{
+    HRESULT com_hr;
+    if (!xa_com_enter(&com_hr)) {
+        xa_log_result("CoInitializeEx XAudio2 shutdown", com_hr, NULL);
+        return;
+    }
+    AcquireSRWLockExclusive(&s_xa_engine_lock);
+    xa_release_locked();
+    ReleaseSRWLockExclusive(&s_xa_engine_lock);
+    xa_com_leave(com_hr);
+}
+
+/* Submit one owned staging slot.  Return 0 submitted, 1 slot busy, -1 API
+ * error.  The engine lock keeps the voice alive through the API call; the
+ * state lock serializes slot reuse and reset.  The callback takes neither
+ * lock, so even a synchronous OnBufferEnd cannot deadlock this path. */
+static int xa_submit_at(int slot, const float* samples, UINT32 frames, int silent,
+                        HRESULT* submit_hr, int* was_busy)
+{
+    *submit_hr = S_OK;
+    *was_busy = 0;
+    if (slot < 0 || slot >= XA_NUM_BUFFERS || !samples || !frames ||
+        frames > CELL_AUDIO_BLOCK_SAMPLES) {
+        *submit_hr = E_FAIL;
+        return -1;
+    }
+
+    AcquireSRWLockExclusive(&s_xa_engine_lock);
+    if (!s_xa_source || s_xa_stream_stopped) {
+        *submit_hr = E_FAIL;
+        ReleaseSRWLockExclusive(&s_xa_engine_lock);
+        return -1;
+    }
+    AcquireSRWLockExclusive(&s_xa_state_lock);
+    /* The callback writes this word with InterlockedCompareExchange64 without
+     * taking s_xa_state_lock.  Use an atomic read as well as an atomic write. */
+    if (InterlockedCompareExchange64(&s_xa_stage_token[slot], 0, 0) != 0) {
+        *was_busy = 1;
+        *submit_hr = E_FAIL;
+        ReleaseSRWLockExclusive(&s_xa_state_lock);
+        ReleaseSRWLockExclusive(&s_xa_engine_lock);
+        return 1;
+    }
+    float* stage = s_xa_stage[slot];
+    if (silent) memset(stage, 0, frames * 2 * sizeof(float));
+    else memcpy(stage, samples, frames * 2 * sizeof(float));
+    const LONG64 token = xa_next_token(slot);
+    InterlockedExchange64(&s_xa_stage_token[slot], token);
+    InterlockedIncrement(&s_xa_busy);
+
+    XAUDIO2_BUFFER buffer;
+    memset(&buffer, 0, sizeof buffer);
+    buffer.AudioBytes = frames * 2 * (UINT32)sizeof(float);
+    buffer.pAudioData = (const BYTE*)stage;
+    buffer.pContext = (void*)(uintptr_t)token;
+    *submit_hr = IXAudio2SourceVoice_SubmitSourceBuffer(s_xa_source, &buffer, NULL);
+    if (FAILED(*submit_hr)) {
+        /* A failed submission has no queued buffer.  If a mock or implementation
+         * nevertheless completed it, the token compare prevents a double drop. */
+        if (InterlockedCompareExchange64(&s_xa_stage_token[slot], 0, token) == token)
+            InterlockedDecrement(&s_xa_busy);
+        ReleaseSRWLockExclusive(&s_xa_state_lock);
+        ReleaseSRWLockExclusive(&s_xa_engine_lock);
+        return -1;
+    }
+    ReleaseSRWLockExclusive(&s_xa_state_lock);
+    ReleaseSRWLockExclusive(&s_xa_engine_lock);
+    return 0;
+}
+
+#ifdef PS3RECOMP_UWP
+int cellAudioHardwareDryRun(void)
+{
+    const HRESULT apartment = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    xa_log_result("CoInitializeEx dry-run MTA", apartment, NULL);
+    if (FAILED(apartment)) {
+        ds_boot_log_c("[dry-run] CoInitializeEx(XAudio2) failed hr=0x%08lX", (unsigned long)apartment);
+        return -1;
+    }
+    int result = -1;
+    if (audio_backend_init() == 0) {
+        static const float silence[CELL_AUDIO_BLOCK_SAMPLES * 2] = {0};
+        HRESULT submit = S_OK;
+        int was_busy = 0;
+        const int submitted = xa_submit_at(0, silence, CELL_AUDIO_BLOCK_SAMPLES, 1,
+                                           &submit, &was_busy);
+        if (submitted != 0 && was_busy) submit = E_FAIL;
+        xa_log_result("SubmitSourceBuffer dry-run", submit, NULL);
+        const ULONGLONG deadline = GetTickCount64() + 2000;
+        while (submitted == 0 && SUCCEEDED(submit) &&
+               InterlockedCompareExchange(&s_xa_busy, 0, 0) != 0 &&
+               GetTickCount64() < deadline) Sleep(1);
+        const HRESULT voice_error = (HRESULT)InterlockedCompareExchange(&s_xa_voice_error, 0, 0);
+        xa_log_result("OnVoiceError dry-run", voice_error, NULL);
+        result = submitted == 0 && SUCCEEDED(submit) && SUCCEEDED(voice_error) &&
+                 InterlockedCompareExchange(&s_xa_busy, 0, 0) == 0 ? 0 : -1;
+        ds_boot_log_c("[dry-run] XAudio2 submit=0x%08X voice_error=0x%08X completed=%d",
+            (unsigned int)submit, (unsigned int)voice_error, result == 0);
+    }
+    audio_backend_shutdown();
+    CoUninitialize();
+    return result;
+}
+#endif
+
+static int xa_source_ready(void)
+{
+    AcquireSRWLockExclusive(&s_xa_engine_lock);
+    const int ready = s_xa_source != NULL;
+    ReleaseSRWLockExclusive(&s_xa_engine_lock);
+    return ready;
+}
+
+static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+{
+    if (!xa_source_ready()) return;
+    if (num_samples > CELL_AUDIO_BLOCK_SAMPLES) num_samples = CELL_AUDIO_BLOCK_SAMPLES;
+    if (num_samples == 0) return;
+
+    static int mute = -1;
+    /* Value-aware: the shell writes "0" when unmuted; presence is not "on". */
+    if (mute < 0) {
+        const char* value = getenv("PS3_MUTE");
+        mute = value && value[0] && !(value[0] == '0' && !value[1]);
+    }
+
+    const int first = (int)InterlockedCompareExchange(&s_xa_stage_next, 0, 0);
+    HRESULT last_error = S_OK;
+    for (int attempt = 0; attempt < XA_NUM_BUFFERS; ++attempt) {
+        const int slot = (first + attempt) % XA_NUM_BUFFERS;
+        HRESULT submit = S_OK;
+        int was_busy = 0;
+        const int rc = xa_submit_at(slot, stereo_samples, num_samples, mute, &submit, &was_busy);
+        if (rc == 0) {
+            InterlockedExchange(&s_xa_stage_next, (slot + 1) % XA_NUM_BUFFERS);
+            return;
+        }
+        if (!was_busy) { last_error = submit; break; }
+    }
+    g_audio_dropped += num_samples;
+    if (FAILED(last_error)) {
+        static int logged = 0;
+        if (!logged) { xa_log_result("SubmitSourceBuffer mixer", last_error, NULL); logged = 1; }
+    }
+}
+
+static int audio_backend_room(void)
+{
+    AcquireSRWLockExclusive(&s_xa_engine_lock);
+    if (!s_xa_source) {
+        ReleaseSRWLockExclusive(&s_xa_engine_lock);
+        return -1;
+    }
+    LONG busy = InterlockedCompareExchange(&s_xa_busy, 0, 0);
+    ReleaseSRWLockExclusive(&s_xa_engine_lock);
+    if (busy < 0) busy = 0;
+    if (busy > XA_NUM_BUFFERS) busy = XA_NUM_BUFFERS;
+    return (int)((XA_NUM_BUFFERS - busy) * CELL_AUDIO_BLOCK_SAMPLES);
+}
+
+static void audio_backend_wait(void)
+{
+    if (!xa_source_ready()) { Sleep(1); return; }
+    for (int i = 0; i < 500; ++i) {
+        const LONG busy = InterlockedCompareExchange(&s_xa_busy, 0, 0);
+        if (busy < XA_NUM_BUFFERS) return;
+        Sleep(1);
+    }
+}
+
+static u32 audio_backend_queued_samples(void)
+{
+    AcquireSRWLockExclusive(&s_xa_engine_lock);
+    if (!s_xa_source) {
+        ReleaseSRWLockExclusive(&s_xa_engine_lock);
+        return 0;
+    }
+    LONG busy = InterlockedCompareExchange(&s_xa_busy, 0, 0);
+    ReleaseSRWLockExclusive(&s_xa_engine_lock);
+    if (busy < 0) busy = 0;
+    if (busy > XA_NUM_BUFFERS) busy = XA_NUM_BUFFERS;
+    return (u32)busy * CELL_AUDIO_BLOCK_SAMPLES;
+}
+
+/* Save-state load: stop the source and discard every buffer queued by the old
+ * world.  The engine and mastering voice stay alive after a successful flush.
+ * If either operation fails, recreate the backend instead of clearing the
+ * ownership table while old buffers might still be queued. */
+static void audio_backend_reset(void)
+{
+    HRESULT reset_hr = S_OK;
+    int recreate = 0;
+    AcquireSRWLockExclusive(&s_xa_engine_lock);
+    if (s_xa_source && !s_xa_stream_stopped) {
+        const HRESULT stop_hr = IXAudio2SourceVoice_Stop(s_xa_source, 0, XAUDIO2_COMMIT_NOW);
+        xa_log_result("SourceVoice Stop (save state)", stop_hr, s_xa_source);
+        const HRESULT flush_hr = SUCCEEDED(stop_hr)
+            ? IXAudio2SourceVoice_FlushSourceBuffers(s_xa_source) : stop_hr;
+        xa_log_result("FlushSourceBuffers (save state)", flush_hr, s_xa_source);
+        if (FAILED(flush_hr)) {
+            reset_hr = flush_hr;
+            recreate = 1;
+        } else {
+            s_xa_stream_stopped = 1;
+        }
+    }
+    if (!recreate) xa_reset_state();
+    ReleaseSRWLockExclusive(&s_xa_engine_lock);
+    if (recreate) {
+        xa_log_result("Reset failed; recreating XAudio2 backend", reset_hr, NULL);
+        audio_backend_shutdown();
+        audio_backend_init();
+    }
+}
+
+static void audio_backend_restart(void)
+{
+    AcquireSRWLockExclusive(&s_xa_engine_lock);
+    if (s_xa_source && s_xa_stream_stopped && !s_xa_engine_stopped) {
+        const HRESULT hr = IXAudio2SourceVoice_Start(s_xa_source, 0, XAUDIO2_COMMIT_NOW);
+        xa_log_result("SourceVoice Start (save state)", hr, s_xa_source);
+        if (SUCCEEDED(hr)) s_xa_stream_stopped = 0;
+    }
+    ReleaseSRWLockExclusive(&s_xa_engine_lock);
+}
+
+#endif /* AUDIO_BACKEND_XAUDIO2 */
+
+/* Platform-lifecycle hooks called by the Xbox shell inside its PLM events.
+ * XAudio2 keeps its engine object across suspension, so resume is a StartEngine
+ * rather than a voice rebuild (which would discard queued state). */
+void cellAudio_host_suspend(void)
+{
+#if AUDIO_BACKEND_XAUDIO2
+    HRESULT com_hr;
+    if (!xa_com_enter(&com_hr)) {
+        xa_log_result("CoInitializeEx XAudio2 suspend", com_hr, NULL);
+        return;
+    }
+    AcquireSRWLockExclusive(&s_xa_engine_lock);
+    if (s_xa && !s_xa_engine_stopped) {
+        IXAudio2_StopEngine(s_xa);
+        s_xa_engine_stopped = 1;
+    }
+    ReleaseSRWLockExclusive(&s_xa_engine_lock);
+    xa_com_leave(com_hr);
+#endif
+}
+
+void cellAudio_host_resume(void)
+{
+#if AUDIO_BACKEND_XAUDIO2
+    HRESULT com_hr;
+    if (!xa_com_enter(&com_hr)) {
+        xa_log_result("CoInitializeEx XAudio2 resume", com_hr, NULL);
+        return;
+    }
+    AcquireSRWLockExclusive(&s_xa_engine_lock);
+    if (s_xa && s_xa_engine_stopped) {
+        const HRESULT hr = IXAudio2_StartEngine(s_xa);
+        if (SUCCEEDED(hr)) s_xa_engine_stopped = 0;
+        else printf("[cellAudio] XAudio2 StartEngine on resume failed: 0x%08lX\n",
+                    (unsigned long)hr);
+    }
+    ReleaseSRWLockExclusive(&s_xa_engine_lock);
+    xa_com_leave(com_hr);
+#endif
+}
+
+
 
 /* ---------------------------------------------------------------------------
  * Mixing

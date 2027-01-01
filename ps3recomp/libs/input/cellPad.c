@@ -4,9 +4,10 @@
  * Reads real gamepad input from the host and translates to PS3 pad format.
  *
  * Backend selection:
- *   - Windows default: the host controller manager (pad_host.h, no extra
- *     dependencies): XInput pads plus DualShock 3/4, DualSense, Switch Pro and
- *     other HID gamepads over USB and Bluetooth, on all 7 ports, with hotplug
+ *   - Desktop Windows default: the host controller manager (pad_host.h, no
+ *     extra dependencies): XInput pads plus DualShock 3/4, DualSense, Switch
+ *     Pro and other HID gamepads over USB and Bluetooth, on all 7 ports, with
+ *     hotplug. Xbox UWP uses the WinRT Gamepad publisher in xbox/pad_uwp.c.
  *   - Everywhere else / if PS3RECOMP_PAD_USE_SDL2 is defined: SDL2 GameController
  *
  * Define PS3RECOMP_PAD_USE_SDL2 to force SDL2 backend on Windows.
@@ -28,7 +29,12 @@
  * Backend selection
  * -----------------------------------------------------------------------*/
 
-#if defined(PS3RECOMP_PAD_USE_SDL2)
+#if defined(PS3RECOMP_UWP)
+  /* The C++ shell publishes Windows.Gaming.Input snapshots.  Do not let a
+   * desktop SDL/XInput/HID choice pull those backends into AppContainer. */
+  #define PAD_BACKEND_SDL2  0
+  #define PAD_BACKEND_HOST  1
+#elif defined(PS3RECOMP_PAD_USE_SDL2)
   #define PAD_BACKEND_SDL2  1
   #define PAD_BACKEND_HOST  0
 #elif defined(_WIN32)
@@ -39,7 +45,7 @@
   #define PAD_BACKEND_HOST  0
 #endif
 
-#if PAD_BACKEND_HOST
+#if PAD_BACKEND_HOST && defined(_WIN32)
   #ifndef WIN32_LEAN_AND_MEAN
     #define WIN32_LEAN_AND_MEAN
   #endif
@@ -55,6 +61,13 @@
  * -----------------------------------------------------------------------*/
 
 #define PAD_MAX_HOST_PORTS  CELL_PAD_MAX_PORT_NUM   /* all 7 PS3 ports */
+/* Only desktop Win32 owns a window procedure, raw input, or GetAsyncKeyState.
+ * UWP gets those inputs through Windows.Gaming.Input/CoreWindow instead. */
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
+#define PAD_DESKTOP_WIN32 1
+#else
+#define PAD_DESKTOP_WIN32 0
+#endif
 
 typedef struct {
     int  connected;
@@ -137,11 +150,11 @@ static int s_sdl_inited = 0;
 static int s_pad_backend_up = 0;
 
 /* ---------------------------------------------------------------------------
- * Host controller backend (Windows): pad_host.h
+ * Host snapshot backend: pad_host.h
  *
- * pad_host_win.c owns the physical controllers on threads of its own --
- * XInput pads, and HID pads through the pad_hid_*.c drivers -- and keeps the
- * latest state of each PS3 port in a snapshot. A poll here only copies the
+ * Desktop pad_host_win.c owns XInput/HID controllers on threads of its own;
+ * UWP pad_uwp.c owns the WinRT Gamepad snapshots.  Both keep the latest state
+ * of each PS3 port in the same snapshot contract.  A poll here only copies
  * snapshots: a guest thread never calls into a driver or waits on a device.
  * -----------------------------------------------------------------------*/
 
@@ -301,14 +314,22 @@ static void pad_poll_host(void)
     s_was_valid = 1;
 }
 
+#if PAD_DESKTOP_WIN32
 static void kbm_ensure(void);   /* keyboard/mouse part below: loads input.ini */
+#endif
 
 static void pad_init_backend(void)
 {
+#if defined(PS3RECOMP_UWP)
+    if (s_pad_backend_up) return;
+    InterlockedExchange(&s_pad_window_up, 1); /* the UWP shell has a CoreWindow */
+#endif
     /* input.ini first: its [controller] section (backends, deadzone, ...)
      * applies before the first scan. Both are idempotent: an init after
      * cellPadEnd, or after a save-state load made them, opens nothing twice. */
+#if PAD_DESKTOP_WIN32
     kbm_ensure();
+#endif
     padhost_init();   /* opens the controllers present now, prints the list */
     s_was_valid = 0;  /* report the controllers present now once more */
     s_pad_backend_up = 1;
@@ -516,7 +537,7 @@ static void pad_shutdown_backend(void)
  * menu would otherwise move Cole); the keys still held when it ends stay
  * blocked until released, the focus-gain rule.
  * -----------------------------------------------------------------------*/
-#ifdef _WIN32
+#if PAD_DESKTOP_WIN32
 #include "pad_kbm.h"
 #include "pad_hotkeys.h"
 
@@ -1318,7 +1339,7 @@ int cellPad_kbm_set(const char* key, const char* value) { (void)key; (void)value
 int cellPad_kbm_unbind_key(int vk) { (void)vk; return 0; }
 int cellPad_host_mouse_release(void) { return 0; }
 void cellPad_host_mouse_capture(void* hwnd) { (void)hwnd; }
-#endif /* _WIN32 */
+#endif /* PAD_DESKTOP_WIN32 */
 
 void cellPad_host_set_system_hook(void (*fn)(int port, int what)) { s_sys_hook = fn; }
 
@@ -1379,7 +1400,7 @@ static void pad_poll_backend(void)
 #elif PAD_BACKEND_SDL2
     pad_poll_sdl2();
 #endif
-#ifdef _WIN32
+#if PAD_DESKTOP_WIN32
     pad_poll_kbm();   /* port 0: IS the pad without a controller, merges with one */
 #endif
 }
@@ -2218,7 +2239,7 @@ int cellPad_ss_restore_done(char* why, size_t n)
 #if PAD_BACKEND_HOST
     s_was_valid = 0;
 #endif
-#ifdef _WIN32
+#if PAD_DESKTOP_WIN32
     for (int i = 0; i < 8; i++) InterlockedExchange(&s_kbm_latch[i], 0);
     InterlockedExchange(&s_kbm_mdx, 0);
     InterlockedExchange(&s_kbm_mdy, 0);

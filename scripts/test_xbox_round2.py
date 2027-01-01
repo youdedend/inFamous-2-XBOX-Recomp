@@ -33,11 +33,16 @@ def audit_contract() -> None:
     # Keep comments out of this source-selection check while preserving the
     # executable CMake language (including its quoted add_executable lines).
     cmake = "\n".join(line.split("#", 1)[0] for line in cmake.splitlines())
-    for source in ("XboxShell.cpp", "if2_graphics.cpp", "dryrun_guest.cpp",
+    for source in ("XboxShell.cpp", "if2_graphics.cpp", "if2_gamepad_bridge.cpp",
+                   "pad_uwp.c", "if2_uwp_adapters", "dryrun_guest.cpp",
                    "uwp_fs.c", "boot_log.c", "ppu_recomp_stub.c"):
         check(source in cmake, f"public UWP target is missing {source}")
     for source in ("ps3recomp_runtime", "generated/ppu", "src/main.cpp"):
         check(source not in cmake, f"public dry-run target contains {source}")
+    for source in ("cellAudio.c", "cellPad.c", "cellFs.c", "cellGame.c",
+                   "cellSaveData.c", "options.c", "ppu_fs.cpp", "sys_fs.c", "ss_ui.c"):
+        check(source in cmake, f"UWP adapter target is missing {source}")
+    check("xaudio2.lib" in cmake, "UWP adapter target must link xaudio2.lib")
 
     stub = (ROOT / "xbox/ppu_recomp_stub.c").read_text(encoding="utf-8")
     check(re.search(r"function_table_count\s*=\s*0\s*;", stub) is not None,
@@ -56,7 +61,8 @@ def audit_contract() -> None:
         "FindFirstFileW(", "FindFirstFileA(", "GetModuleFileNameA(",
     )
     for name in ("xbox/uwp_fs.c", "xbox/boot_log.c", "xbox/dryrun_guest.cpp",
-                 "xbox/ppu_recomp_stub.c"):
+                 "xbox/ppu_recomp_stub.c", "xbox/if2_gamepad_bridge.cpp",
+                 "xbox/pad_uwp.c", "xbox/if2_dryrun_audio_stub.c"):
         path = ROOT / name
         check(path.is_file(), f"missing Round 2 source {name}")
         if not path.is_file():
@@ -75,6 +81,13 @@ def audit_contract() -> None:
         text = (ROOT / name).read_text(encoding="utf-8", errors="ignore")
         check(symbol in text, f"{name} does not use the 64-bit {symbol} adapter")
 
+    bridge = (ROOT / "xbox/if2_gamepad_bridge.cpp").read_text(encoding="utf-8")
+    poll_body = bridge.split("if2_uwp_poll_gamepads", 1)[1]
+    check("Gamepad::Gamepads()" not in poll_body,
+          "frame input must use the event-cached gamepad list")
+    check("Gamepad::GamepadAdded" in bridge and "Gamepad::GamepadRemoved" in bridge,
+          "gamepad hotplug events must maintain the cache")
+
     shell = (ROOT / "xbox/XboxShell.cpp").read_text(encoding="utf-8")
     for symbol in ("uwp_fs_probe_usb", "PublishVfsRoots", "PS3_VFS_ROOT",
                    "PS3_HDD0_ROOT", "PS3_HDD1_ROOT", "PS3_ISO_PATH"):
@@ -82,6 +95,10 @@ def audit_contract() -> None:
     for token in ("GetFullPathNameA(", "GetModuleFileNameA(", "MoveFileExA(",
                   "DeleteFileA(", "CreateDirectoryA(", "GetFileAttributesA("):
         check(token not in code_only(shell), f"desktop path API {token} in XboxShell.cpp")
+    check("if2_uwp_shutdown_gamepad_bridge();" in shell,
+          "shell teardown must revoke the gamepad cache events")
+    check("cellAudio_host_suspend();" in shell and "cellAudio_host_resume();" in shell,
+          "PLM audio lifecycle hooks must remain connected")
 
     vfs = (ROOT / "xbox/uwp_vfs_paths.h").read_text(encoding="utf-8")
     for symbol in ("dev_flash", "dev_usb000", "roots->flash", "roots->usb"):
@@ -155,6 +172,44 @@ def host_tests() -> None:
         build_and_run("test_boot_log", ["xbox/tests/test_boot_log.c", "xbox/boot_log.c"], [],
                       ["-DPS3RECOMP_UWP", "-I", str(ROOT / "xbox")])
         build_and_run("test_vm_ranges", ["xbox/tests/test_vm_ranges.c"], [])
+        build_and_run("test_pad_uwp", ["xbox/tests/test_pad_uwp.c", "xbox/pad_uwp.c"],
+                      ["-Ixbox", "-Ips3recomp/libs/input"], ["-DPS3RECOMP_UWP"])
+
+        gamepad_math = out / "test_gamepad_math"
+        run([cxx, "-std=c++17", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+             "-g", "-O1", *sanitizers, "-I", str(ROOT / "xbox"),
+             str(ROOT / "xbox/tests/test_gamepad_math.cpp"), "-o", str(gamepad_math)], env)
+        if gamepad_math.exists():
+            run([str(gamepad_math)], env)
+
+        iso_source = ROOT / "ps3recomp/runtime/ppu/tests/test_ppu_iso.c"
+        iso_include = ROOT / "ps3recomp/runtime/ppu"
+        iso_c = out / "test_ppu_iso_c"
+        run([cc, "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+             "-g", "-O1", *sanitizers, "-I", str(iso_include),
+             str(iso_source), "-o", str(iso_c)], env)
+        if iso_c.exists():
+            run([str(iso_c)], env)
+        iso_cpp = out / "test_ppu_iso_cpp"
+        run([cxx, "-std=c++17", "-Wall", "-Wextra", "-Wpedantic", "-Werror",
+             "-g", "-O1", *sanitizers, "-I", str(iso_include), "-x", "c++",
+             str(iso_source), "-o", str(iso_cpp)], env)
+        if iso_cpp.exists():
+            run([str(iso_cpp)], env)
+
+        iso_fs = out / "test_ppu_fs_iso"
+        iso_fs_dir = out / "iso-fs"
+        iso_fs_dir.mkdir()
+        run([cxx, "-std=c++17", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Wpedantic",
+             "-Werror", "-g", "-O1", *sanitizers,
+             "-I", str(ROOT), "-I", str(ROOT / "xbox"),
+             "-I", str(ROOT / "ps3recomp/include"),
+             "-I", str(ROOT / "ps3recomp/runtime/ppu"),
+             "-I", str(ROOT / "ps3recomp/libs/filesystem"),
+             str(ROOT / "ps3recomp/runtime/ppu/tests/test_ppu_fs_iso.cpp"),
+             "-pthread", "-o", str(iso_fs)], env)
+        if iso_fs.exists():
+            run([str(iso_fs), str(iso_fs_dir)], env)
 
         abi = out / "test_ppu_abi"
         run([cxx, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-class-memaccess",
@@ -175,6 +230,9 @@ def host_tests() -> None:
             run(command, env)
             if executable.exists():
                 run([str(executable)], env)
+
+        run([sys.executable, str(ROOT / "xbox/tests/test_xaudio2_backend.py")], env)
+        run([sys.executable, str(ROOT / "xbox/tests/test_xaudio2_import.py")], env)
 
 
 def main() -> int:

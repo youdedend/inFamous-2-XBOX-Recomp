@@ -1,9 +1,10 @@
 // XboxShell.cpp -- Round 1 AppContainer shell for inFAMOUS 2 Recomp.
 //
-// This translation unit is the complete UWP dry-run host.  It does not include
-// ps3recomp, a lifted PPU/SPU translation unit, or a game executable.  Round 2
-// will replace dryrun_guest.cpp with the real runtime; until then Launch runs
-// only the explicitly named stub and reports that no guest was executed.
+// This translation unit is the complete UWP dry-run host.  It links host-only
+// input/audio lifecycle adapters, but no ps3recomp runtime, lifted PPU/SPU
+// translation unit, or game executable.  Round 2 will replace dryrun_guest.cpp
+// with the real runtime; until then Launch runs only the explicitly named stub
+// and reports that no guest was executed.
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -44,7 +45,9 @@
 #include "dryrun_guest.h"
 #include "if2_boot_log.h"
 #include "if2_graphics.h"
+#include "if2_gamepad_bridge.h"
 #include "if2_platform.h"
+#include "../ps3recomp/libs/audio/cellAudio.h"
 #include "if2_sfo.h"
 #include "ui/ui_d3d12.h"
 #include "ui/ui_model.h"
@@ -316,6 +319,8 @@ struct XboxShell : winrt::implements<XboxShell, IFrameworkViewSource, IFramework
             Log("XboxShell: LocalState unavailable 0x%08X", (unsigned)e.code().value);
         }
 
+        if2_uwp_init_gamepad_bridge();
+
         const auto tier = xbox::hw::DetectConsoleTier();
         const char* tierName = tier == xbox::hw::ConsoleTier::SeriesX ? "Xbox Series X" :
                                tier == xbox::hw::ConsoleTier::SeriesS ? "Xbox Series S" :
@@ -432,6 +437,7 @@ struct XboxShell : winrt::implements<XboxShell, IFrameworkViewSource, IFramework
         LogLine("XboxShell: Uninitialize");
         m_quit.store(true);
         StopTelemetry();
+        if2_uwp_shutdown_gamepad_bridge();
         try {
             if (m_suspendingToken) { CoreApplication::Suspending(m_suspendingToken); m_suspendingToken = {}; }
             if (m_resumingToken) { CoreApplication::Resuming(m_resumingToken); m_resumingToken = {}; }
@@ -540,33 +546,7 @@ private:
     }
 
     uint32_t ReadInput() {
-        uint32_t mask = 0;
-        try {
-            using winrt::Windows::Gaming::Input::Gamepad;
-            using winrt::Windows::Gaming::Input::GamepadButtons;
-            for (auto const& pad : Gamepad::Gamepads()) {
-                const auto reading = pad.GetCurrentReading();
-                const uint32_t buttons = (uint32_t)reading.Buttons;
-                auto has = [&](GamepadButtons button) { return (buttons & (uint32_t)button) != 0; };
-                if (has(GamepadButtons::A)) mask |= xbox::ui::kBtnA;
-                if (has(GamepadButtons::B)) mask |= xbox::ui::kBtnB;
-                if (has(GamepadButtons::X)) mask |= xbox::ui::kBtnX;
-                if (has(GamepadButtons::Y)) mask |= xbox::ui::kBtnY;
-                if (has(GamepadButtons::View)) mask |= xbox::ui::kBtnView;
-                if (has(GamepadButtons::Menu)) mask |= xbox::ui::kBtnMenu;
-                if (has(GamepadButtons::LeftShoulder)) mask |= xbox::ui::kBtnLB;
-                if (has(GamepadButtons::RightShoulder)) mask |= xbox::ui::kBtnRB;
-                if (has(GamepadButtons::DPadUp)) mask |= xbox::ui::kBtnUp;
-                if (has(GamepadButtons::DPadDown)) mask |= xbox::ui::kBtnDown;
-                if (has(GamepadButtons::DPadLeft)) mask |= xbox::ui::kBtnLeft;
-                if (has(GamepadButtons::DPadRight)) mask |= xbox::ui::kBtnRight;
-                const float deadzone = (float)m_ui.settings().deadzone;
-                mask |= xbox::ui::StickToMask((float)reading.LeftThumbstickX,
-                                              (float)reading.LeftThumbstickY, deadzone);
-                mask |= xbox::ui::StickToMask((float)reading.RightThumbstickX,
-                                              (float)reading.RightThumbstickY, deadzone);
-            }
-        } catch (...) {}
+        uint32_t mask = if2_uwp_poll_gamepads((float)m_ui.settings().deadzone);
         try {
             using winrt::Windows::System::VirtualKey;
             using winrt::Windows::UI::Core::CoreVirtualKeyStates;
@@ -934,6 +914,7 @@ private:
         try {
             LogLine("PLM: suspending; releasing UI presentation within the deferral");
             m_suspended.store(true);
+            cellAudio_host_suspend();
             m_graphicsReady.store(false);
             m_overlay.Shutdown();
             m_graphics.Shutdown();
@@ -951,6 +932,7 @@ private:
         catch (...) { LogLine("PLM: graphics resume failed"); }
         StartTelemetry();
         m_suspended.store(false);
+        cellAudio_host_resume();
     }
 
     CoreWindow m_window{nullptr};

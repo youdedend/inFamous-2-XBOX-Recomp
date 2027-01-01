@@ -13,6 +13,7 @@
  * Context-aware HLE: guest pointers (path, buffers, out params) are read/written
  * through vm_base in big-endian.
  */
+#include "ppu_iso.h"         /* read-only ISO9660/Joliet/UDF disc images */
 #include "ppu_recomp.h"      /* ppu_context */
 #include "../../libs/filesystem/edat.h"
 #include "ps3emu/nid.h"      /* ps3_compute_nid */
@@ -24,6 +25,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <atomic>
+#include <mutex>
 #include <sys/stat.h>
 #include "../platform/if2_host_stat.h"
 #include "../platform/win32_dirent.h"   /* <dirent.h>, or a Win32 stand-in */
@@ -45,6 +48,13 @@ extern "C" void ydkj_host_bt(const char* tag);
  * In particular, UWP must not pass a 64-bit guest offset through UCRT long. */
 #define IF2_FS_SEEK64(f, o, w) if2_host_seek64((f), (int64_t)(o), (w))
 #define IF2_FS_TELL64(f)       if2_host_tell64((f))
+#if defined(_WIN32)
+#  define IF2_FS_LOCKFILE(f)   _lock_file(f)
+#  define IF2_FS_UNLOCKFILE(f) _unlock_file(f)
+#else
+#  define IF2_FS_LOCKFILE(f)   flockfile(f)
+#  define IF2_FS_UNLOCKFILE(f) funlockfile(f)
+#endif
 
 extern "C" uint8_t* vm_base;
 extern "C" void ppu_guest_caller(char* out, size_t n);
@@ -78,7 +88,9 @@ extern "C" void     vm_write64(uint64_t a, uint64_t v);
 #endif
 
 /* Host root that the PS3 mount points map into (dir containing PS3_GAME). */
-extern "C" const char* ppu_vfs_root = ".";
+extern "C" {
+const char* ppu_vfs_root = ".";
+}
 
 /* CELL_FS return / mode / flag constants. */
 #define CELL_OK              0
@@ -228,10 +240,35 @@ static uint32_t g_fd_flags[FS_MAX];
 static uint8_t  g_fd_sdata[FS_MAX];
 static uint8_t  g_fd_edat[FS_MAX];
 static uint32_t g_dir_read[FS_MAX];
+/* g_fd_wr: 1 = this fd was opened write-only or read-write. */
+static uint8_t  g_fd_wr[FS_MAX];
+
+/* Host streams and disc entries share one descriptor number space.  The
+ * lock makes allocation, metadata publication, and close atomic with respect
+ * to a concurrent reader; the ISO entry itself remains owned by the
+ * process-lifetime mount. */
+static std::mutex g_fd_lock;
+struct iso_file_slot { const ppu_iso_entry* entry; uint64_t pos; };
+struct iso_dir_slot {
+    const ppu_iso_entry** items;
+    size_t count;
+    size_t idx;
+    int used;
+};
+static iso_file_slot g_iso_files[FS_MAX];
+static iso_dir_slot g_iso_dirs[FS_MAX];
+static std::mutex g_iso_pos_lock[FS_MAX];
+
+static int iso_slot_busy(int i)
+{
+    return g_iso_files[i].entry != nullptr || g_iso_dirs[i].used;
+}
 
 /* Record a new fd's paths and origin (strncpy zero-fills: no tail of an older
- * path is left behind for a save state to copy). */
-static void fd_note_open(int fd, const char* gpath, const char* hpath, uint32_t flags, int sdata, int edat)
+ * path is left behind for a save state to copy).  The locked form is used by
+ * allocation so a descriptor cannot become visible with partial metadata. */
+static void fd_note_open_locked(int fd, const char* gpath, const char* hpath,
+                                uint32_t flags, int sdata, int edat)
 {
     strncpy(g_fd_path[fd], gpath, FSFD_PATH_MAX - 1);   g_fd_path[fd][FSFD_PATH_MAX - 1] = 0;
     strncpy(g_fd_hpath[fd], hpath, FSFD_PATH_MAX - 1);  g_fd_hpath[fd][FSFD_PATH_MAX - 1] = 0;
@@ -240,28 +277,293 @@ static void fd_note_open(int fd, const char* gpath, const char* hpath, uint32_t 
     g_fd_edat[fd]  = (uint8_t)edat;
 }
 
-static int fd_alloc_file(FILE* f)
+/* Save-state restoration runs with the guest stopped.  Keep this wrapper for
+ * that path; normal opens use fd_alloc_* below and hold the lock throughout. */
+static void fd_note_open(int fd, const char* gpath, const char* hpath,
+                         uint32_t flags, int sdata, int edat)
 {
-    for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i]) { g_files[i] = f; return i; }
+    std::lock_guard<std::mutex> hold(g_fd_lock);
+    fd_note_open_locked(fd, gpath, hpath, flags, sdata, edat);
+}
+
+static int fd_alloc_file(FILE* f, const char* gpath, const char* hpath,
+                         uint32_t flags, int sdata, int edat, int usm, int wr)
+{
+    std::lock_guard<std::mutex> hold(g_fd_lock);
+    for (int i = 3; i < FS_MAX; i++)
+        if (!g_files[i] && !g_dirs[i] && !iso_slot_busy(i)) {
+            g_files[i] = f;
+            g_fd_usm[i] = (uint8_t)(usm != 0);
+            g_fd_wr[i] = (uint8_t)(wr != 0);
+            g_dir_read[i] = 0;
+            fd_note_open_locked(i, gpath, hpath, flags, sdata, edat);
+            return i;
+        }
     return -1;
 }
-static int fd_alloc_dir(DIR* d)
+static int fd_alloc_dir(DIR* d, const char* gpath, const char* hpath,
+                        uint32_t consumed)
 {
-    for (int i = 3; i < FS_MAX; i++) if (!g_files[i] && !g_dirs[i]) { g_dirs[i] = d; return i; }
+    std::lock_guard<std::mutex> hold(g_fd_lock);
+    for (int i = 3; i < FS_MAX; i++)
+        if (!g_files[i] && !g_dirs[i] && !iso_slot_busy(i)) {
+            g_dirs[i] = d;
+            g_fd_usm[i] = 0;
+            g_fd_wr[i] = 0;
+            g_dir_read[i] = consumed;
+            fd_note_open_locked(i, gpath, hpath, 0, FSFD_SD_NONE, 0);
+            return i;
+        }
     return -1;
 }
 
+static void write_stat(uint32_t sb, uint32_t mode, uint64_t size);
+static inline void fs_prefault(uint32_t buf, uint64_t len);
+
 /* Save states (runtime/savestate/ss_core.h, M4a): a file the guest has open
  * for writing would not match a snapshot of its writer (the first-boot HDD
- * install, a settings file), so a save waits until it is closed. g_fd_wr: 1
- * = this fd was opened write-only or read-write. Read by the coordinator with
- * every guest thread parked. */
-static uint8_t g_fd_wr[FS_MAX];
+ * install, a settings file), so a save waits until it is closed. Read by the
+ * coordinator with every guest thread parked. */
 static int ppu_fs_ss_write_open(char* what, unsigned n)
 {
     for (int i = 3; i < FS_MAX; i++)
         if (g_files[i] && g_fd_wr[i]) { snprintf(what, n, "%s", g_fd_path[i]); return 1; }
     return 0;
+}
+
+/* ---- read-only disc images (PS3_ISO_PATH) ----
+ * The image is mounted once, on the first disc-path access.  A missing or
+ * keyless image leaves the old loose-folder VFS in charge; a mounted image is
+ * read-only and never changes the writable hdd0/LocalState mapping. */
+static std::mutex g_iso_mount_lock;
+static std::atomic<int> g_iso_state{0}; /* 0 untried, 1 mounted, 2 unavailable */
+static ppu_iso g_iso;
+
+static const char* iso_image_name(void)
+{
+    const char* path = getenv("PS3_ISO_PATH");
+    return path && *path ? path : "(mounted disc)";
+}
+
+static const ppu_iso* iso_mount_slow(void)
+{
+    std::lock_guard<std::mutex> hold(g_iso_mount_lock);
+    const int state = g_iso_state.load(std::memory_order_acquire);
+    if (state != 0) return state == 1 ? &g_iso : nullptr;
+    const char* path = getenv("PS3_ISO_PATH");
+    if (!path || !*path) {
+        g_iso_state.store(2, std::memory_order_release);
+        return nullptr;
+    }
+    const char* dkey = getenv("PS3_ISO_DKEY");
+    const int status = ppu_iso_open_file(&g_iso, path, (dkey && *dkey) ? dkey : nullptr);
+    if (status != PPU_ISO_OK) {
+        fprintf(stderr, "[fs] ISO mount unavailable '%s' (status %d)\n", path, status);
+        ppu_iso_close(&g_iso);
+        g_iso_state.store(2, std::memory_order_release);
+        return nullptr;
+    }
+    size_t files = 0;
+    for (size_t i = 0; i < g_iso.n_entries; ++i)
+        if (!g_iso.entries[i].is_dir) ++files;
+    fprintf(stderr, "[fs] ISO mounted %s files=%zu encrypted=%d\n",
+            path, files, g_iso.encrypted);
+    g_iso_state.store(1, std::memory_order_release);
+    return &g_iso;
+}
+
+static const ppu_iso* iso_get(void)
+{
+    const int state = g_iso_state.load(std::memory_order_acquire);
+    if (state == 1) return &g_iso;
+    if (state == 2) return nullptr;
+    return iso_mount_slow();
+}
+
+/* Test hook: close the mount and forget every virtual slot.  Production never
+ * calls it while guest threads are using the image. */
+extern "C" void ppu_fs_iso_reset_for_test(void)
+{
+    std::lock_guard<std::mutex> mount_hold(g_iso_mount_lock);
+    std::lock_guard<std::mutex> fd_hold(g_fd_lock);
+    for (int i = 3; i < FS_MAX; ++i) {
+        if (g_iso_dirs[i].used) free((void*)g_iso_dirs[i].items);
+        g_iso_files[i] = iso_file_slot{nullptr, 0};
+        g_iso_dirs[i] = iso_dir_slot{nullptr, 0, 0, 0};
+        g_dir_read[i] = 0;
+    }
+    ppu_iso_close(&g_iso);
+    g_iso_state.store(0, std::memory_order_release);
+}
+
+/* Return a normalized /... path only for disc mount points.  Other devices,
+ * especially /dev_hdd0 and /dev_hdd1, are never redirected to the image. */
+static int iso_disc_path(const char* gpath, char* out, size_t cap)
+{
+    if (!gpath) return 0;
+    const char* rel = nullptr;
+    if (strncmp(gpath, "/dev_bdvd", 9) == 0 && (gpath[9] == '\0' || gpath[9] == '/')) rel = gpath + 9;
+    else if (strncmp(gpath, "/app_home", 9) == 0 && (gpath[9] == '\0' || gpath[9] == '/')) rel = gpath + 9;
+    else if (strncmp(gpath, "PS3_GAME", 8) == 0 && (gpath[8] == '\0' || gpath[8] == '/')) rel = gpath;
+    else if (strncmp(gpath, "/PS3_GAME", 9) == 0 && (gpath[9] == '\0' || gpath[9] == '/')) rel = gpath + 8;
+    else return 0;
+    return ppu_iso_normalize(rel, out, cap);
+}
+
+/* 0: not a disc path, or no mounted image; 1: resolved; -1: a disc path
+ * absent from the mounted image.  Once mounted, the host tree must not fill
+ * the gap: that would serve a different disc and bypass the read-only boundary. */
+static int iso_resolve(const char* gpath, const ppu_iso_entry** entry, int* is_dir,
+                       char* norm, size_t cap)
+{
+    char tmp[PPU_ISO_PATH_MAX];
+    if (!iso_disc_path(gpath, tmp, sizeof tmp)) return 0;
+    const ppu_iso* iso = iso_get();
+    if (!iso) return 0;
+    if (norm && cap) snprintf(norm, cap, "%s", tmp);
+    *entry = nullptr;
+    *is_dir = 0;
+    if (tmp[1] == '\0') { *is_dir = 1; return 1; }
+    const ppu_iso_entry* found = ppu_iso_find(iso, tmp);
+    if (!found) return -1;
+    *entry = found;
+    *is_dir = found->is_dir;
+    return 1;
+}
+
+static int fd_alloc_iso_file(const ppu_iso_entry* entry, const char* gpath,
+                             const char* hpath, uint32_t flags, int sdata,
+                             int edat, int usm, int wr)
+{
+    std::lock_guard<std::mutex> hold(g_fd_lock);
+    for (int i = 3; i < FS_MAX; ++i)
+        if (!g_files[i] && !g_dirs[i] && !iso_slot_busy(i)) {
+            g_iso_files[i].pos = 0;
+            g_iso_files[i].entry = entry;
+            g_fd_usm[i] = (uint8_t)(usm != 0);
+            g_fd_wr[i] = (uint8_t)(wr != 0);
+            g_dir_read[i] = 0;
+            fd_note_open_locked(i, gpath, hpath, flags, sdata, edat);
+            return i;
+        }
+    return -1;
+}
+
+static int fd_alloc_iso_dir(const ppu_iso* iso, const char* norm,
+                            const char* gpath, const char* hpath)
+{
+    const size_t cap = iso->n_entries ? iso->n_entries : 1;
+    if (cap > SIZE_MAX / sizeof(const ppu_iso_entry*)) return -1;
+    const ppu_iso_entry** items = (const ppu_iso_entry**)malloc(cap * sizeof *items);
+    if (!items) return -1;
+    size_t count = ppu_iso_list_dir(iso, norm, items, cap);
+    if (count > cap) count = cap;
+    std::lock_guard<std::mutex> hold(g_fd_lock);
+    for (int i = 3; i < FS_MAX; ++i)
+        if (!g_files[i] && !g_dirs[i] && !iso_slot_busy(i)) {
+            g_iso_dirs[i].items = items;
+            g_iso_dirs[i].count = count;
+            g_iso_dirs[i].idx = 0;
+            g_iso_dirs[i].used = 1;
+            g_fd_usm[i] = 0;
+            g_fd_wr[i] = 0;
+            g_dir_read[i] = 0;
+            fd_note_open_locked(i, gpath, hpath, 0, FSFD_SD_NONE, 0);
+            return i;
+        }
+    free(items);
+    return -1;
+}
+
+/* g_fd_lock is held by these two release helpers. */
+static void iso_dir_release_locked(int fd)
+{
+    if (fd < 3 || fd >= FS_MAX || !g_iso_dirs[fd].used) return;
+    free((void*)g_iso_dirs[fd].items);
+    g_iso_dirs[fd] = iso_dir_slot{nullptr, 0, 0, 0};
+    g_dir_read[fd] = 0;
+}
+static void iso_file_release_locked(int fd)
+{
+    if (fd < 3 || fd >= FS_MAX) return;
+    g_iso_files[fd].entry = nullptr;
+    g_iso_files[fd].pos = 0;
+}
+
+static void iso_sdata_open(ppu_context* ctx, const char* gpath,
+                           const ppu_iso_entry* entry, uint32_t fd_ptr)
+{
+    uint8_t magic[4] = {0, 0, 0, 0};
+    const int64_t got = ppu_iso_read(&g_iso, entry, 0, magic, sizeof magic);
+    if (got == 4 && magic[0] == 'N' && magic[1] == 'P' && magic[2] == 'D') {
+        if (entry->size > (uint64_t)SIZE_MAX) {
+            ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO;
+            return;
+        }
+        const size_t encoded_size = (size_t)entry->size;
+        uint8_t* encoded = (uint8_t*)malloc(encoded_size ? encoded_size : 1);
+        const int64_t read = encoded ? ppu_iso_read(&g_iso, entry, 0, encoded, encoded_size) : -1;
+        size_t decrypted_size = 0;
+        uint8_t* decrypted = read == (int64_t)encoded_size
+                           ? sdata_decrypt(encoded, encoded_size, &decrypted_size) : nullptr;
+        free(encoded);
+        if (!decrypted) {
+            /* Never return ciphertext as plaintext.  Match cellFsSdataOpen's
+             * existing unsupported-NPD behaviour: success without a handle. */
+            fprintf(stderr, "[fs] SdataOpen '%s' NPD decrypt failed; no handle returned\n", gpath);
+            ctx->gpr[3] = CELL_OK;
+            return;
+        }
+        FILE* temporary = tmpfile();
+        if (!temporary || fwrite(decrypted, 1, decrypted_size, temporary) != decrypted_size) {
+            if (temporary) fclose(temporary);
+            free(decrypted);
+            ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO;
+            return;
+        }
+        free(decrypted);
+        rewind(temporary);
+        const int fd = fd_alloc_file(temporary, gpath, iso_image_name(), 0,
+                                     FSFD_SD_TMPFILE, 0, 0, 0);
+        if (fd < 0) { fclose(temporary); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+        if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
+        ctx->gpr[3] = CELL_OK;
+        return;
+    }
+    const int fd = fd_alloc_iso_file(entry, gpath, iso_image_name(), 0,
+                                     FSFD_SD_PLAIN, 0, 0, 0);
+    if (fd < 0) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
+    ctx->gpr[3] = CELL_OK;
+}
+
+/* Return 1 when this call was answered by the disc, 0 to use the host VFS. */
+static int iso_open_route(ppu_context* ctx, const char* gpath, uint32_t flags,
+                          uint32_t fd_ptr, int sdata)
+{
+    const int write_intent = (flags & 0x3) != CELL_FS_O_RDONLY ||
+                             (flags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC | CELL_FS_O_APPEND));
+    const ppu_iso_entry* entry = nullptr;
+    int is_dir = 0;
+    const int resolved = iso_resolve(gpath, &entry, &is_dir, nullptr, 0);
+    if (resolved == 0) return 0;
+    if (write_intent) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return 1; }
+    if (resolved < 0) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return 1; }
+    if (is_dir) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EISDIR; return 1; }
+    if (sdata) { iso_sdata_open(ctx, gpath, entry, fd_ptr); return 1; }
+    const int fd = fd_alloc_iso_file(entry, gpath, iso_image_name(), flags,
+                                     FSFD_SD_NONE, 0,
+                                     strstr(gpath, ".usm") != nullptr, 0);
+    if (fd < 0) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return 1; }
+    if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
+    ctx->gpr[3] = CELL_OK;
+    return 1;
+}
+
+static int iso_write_refused(const char* gpath)
+{
+    char normalized[PPU_ISO_PATH_MAX];
+    return iso_disc_path(gpath, normalized, sizeof normalized) && iso_get() != nullptr;
 }
 
 /* ---- handlers ---- */
@@ -271,6 +573,7 @@ static void cellFsOpen(ppu_context* ctx)
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t flags  = (uint32_t)ctx->gpr[4];
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
+    if (iso_open_route(ctx, gpath, flags, fd_ptr, 0)) return;
     if (host_path(hpath, sizeof hpath, gpath) != 0) {
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT;
         return;
@@ -345,12 +648,11 @@ static void cellFsOpen(ppu_context* ctx)
         close(hfd);
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return;
     }
-    int fd = fd_alloc_file(f);
+    int fd = fd_alloc_file(f, gpath, hpath, flags, FSFD_SD_NONE, edat,
+                           strstr(gpath, ".usm") != nullptr,
+                           acc != CELL_FS_O_RDONLY);
     if (fd < 0) { fclose(f); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
-    g_fd_usm[fd] = (strstr(gpath, ".usm") != nullptr) ? 1 : 0;
-    g_fd_wr[fd] = acc != CELL_FS_O_RDONLY;
-    fd_note_open(fd, gpath, hpath, flags, FSFD_SD_NONE, edat);
     /* FS_CALLER=1: name the guest function that opened each file. A title whose
      * streaming layer opens a file and never reads it (You Don't Know Jack's
      * movies) is diagnosed from the opener: its sibling read path is the one
@@ -401,7 +703,8 @@ static int sdata_to_tmpfile(FILE* f, FILE** out, size_t* dec_sz, char* dmagic)
     if (dmagic && *dec_sz >= 4) memcpy(dmagic, dec, 4);
     FILE* tf = tmpfile();
     if (!tf || fwrite(dec, 1, *dec_sz, tf) != *dec_sz) {
-        if (tf) fclose(tf); free(dec);
+        if (tf) fclose(tf);
+        free(dec);
         return -2;
     }
     free(dec);
@@ -429,6 +732,7 @@ static void cellFsSdataOpen(ppu_context* ctx)
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t flags  = (uint32_t)ctx->gpr[4];   /* (opened read-only whatever it says; kept for FSFD) */
     uint32_t fd_ptr = (uint32_t)ctx->gpr[5];
+    if (iso_open_route(ctx, gpath, flags, fd_ptr, 1)) return;
     if (host_path(hpath, sizeof hpath, gpath) != 0) {
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT;
         return;
@@ -473,10 +777,10 @@ static void cellFsSdataOpen(ppu_context* ctx)
             ctx->gpr[3] = CELL_OK; return;   /* don't feed the title ciphertext */
         }
         if (dr != 0) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
-        int fd = fd_alloc_file(tf);
+        int fd = fd_alloc_file(tf, gpath, hpath, flags, FSFD_SD_TMPFILE, edat,
+                               strstr(gpath, ".usm") != nullptr, 0); /* hpath: NPD decrypted */
         if (fd < 0) { fclose(tf); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
         if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
-        fd_note_open(fd, gpath, hpath, flags, FSFD_SD_TMPFILE, edat);   /* hpath: the NPD file decrypted */
         fprintf(stderr, "[fs] SdataOpen '%s' -> fd %d (NPD decrypted, 0x%zX bytes, magic '%c%c%c%c')\n",
                 gpath, fd, dec_sz,
                 dmagic[0]?dmagic[0]:'?', dmagic[1]?dmagic[1]:'?',
@@ -484,10 +788,10 @@ static void cellFsSdataOpen(ppu_context* ctx)
         ctx->gpr[3] = CELL_OK;
         return;
     }
-    int fd = fd_alloc_file(f);
+    int fd = fd_alloc_file(f, gpath, hpath, flags, FSFD_SD_PLAIN, edat,
+                           strstr(gpath, ".usm") != nullptr, 0);
     if (fd < 0) { fclose(f); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
-    fd_note_open(fd, gpath, hpath, flags, FSFD_SD_PLAIN, edat);
     fprintf(stderr, "[fs] SdataOpen '%s' -> fd %d (magic %c%c%c%c)\n", gpath, fd,
             magic[0]?magic[0]:'?', magic[1]?magic[1]:'?', magic[2]?magic[2]:'?', magic[3]?magic[3]:'?');
     ctx->gpr[3] = CELL_OK;
@@ -495,13 +799,35 @@ static void cellFsSdataOpen(ppu_context* ctx)
 
 static void cellFsClose(ppu_context* ctx)
 {
-    int fd = (int)(uint32_t)ctx->gpr[3];
+    const int fd = (int)(uint32_t)ctx->gpr[3];
     if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] close fd=%d  (by %s)\n", fd, w); }
-    if (fd >= 0 && fd < FS_MAX && g_files[fd]) {
-        if (g_fd_usm[fd] && getenv("PS3_FSLOG_READS")) fprintf(stderr, "[USMRD] CLOSE usm fd=%d\n", fd);
-        fclose(g_files[fd]); g_files[fd] = nullptr; g_fd_usm[fd] = 0; g_fd_wr[fd] = 0;
+    FILE* file = nullptr;
+    DIR* directory = nullptr;
+    if (fd >= 3 && fd < FS_MAX) {
+        /* Keep the same pos -> descriptor lock order as ISO read/seek. */
+        std::lock_guard<std::mutex> pos_hold(g_iso_pos_lock[fd]);
+        std::lock_guard<std::mutex> fd_hold(g_fd_lock);
+        file = g_files[fd];
+        directory = g_dirs[fd];
+        if (file) {
+            if (g_fd_usm[fd] && getenv("PS3_FSLOG_READS")) fprintf(stderr, "[USMRD] CLOSE usm fd=%d\n", fd);
+            g_files[fd] = nullptr;
+        } else {
+            iso_file_release_locked(fd);
+        }
+        if (directory) g_dirs[fd] = nullptr;
+        iso_dir_release_locked(fd);
+        g_fd_usm[fd] = 0;
+        g_fd_wr[fd] = 0;
+        g_fd_flags[fd] = 0;
+        g_fd_sdata[fd] = 0;
+        g_fd_edat[fd] = 0;
+        g_fd_path[fd][0] = 0;
+        g_fd_hpath[fd][0] = 0;
     }
+    if (file) fclose(file);
+    if (directory) closedir(directory);
     ctx->gpr[3] = CELL_OK;
 }
 
@@ -527,18 +853,46 @@ static inline void fs_prefault(uint32_t buf, uint64_t len)
     p[len - 1] = p[len - 1];
 }
 
+/* Return 1 for an ISO descriptor, 0 when the caller should use a host FILE*. */
+static int iso_read_fd(ppu_context* ctx, int fd, uint32_t buf, uint64_t nbytes,
+                       uint32_t nread_ptr)
+{
+    if (fd < 3 || fd >= FS_MAX) return 0;
+    std::lock_guard<std::mutex> pos_hold(g_iso_pos_lock[fd]);
+    std::lock_guard<std::mutex> fd_hold(g_fd_lock);
+    const ppu_iso_entry* entry = g_iso_files[fd].entry;
+    if (!entry) return 0;
+    if (ppu_vm_size) {
+        if (buf >= ppu_vm_size) nbytes = 0;
+        else if (nbytes > (uint64_t)ppu_vm_size - buf) nbytes = (uint64_t)ppu_vm_size - buf;
+    }
+    if (nbytes > (uint64_t)SIZE_MAX) nbytes = (uint64_t)SIZE_MAX;
+    fs_prefault(buf, nbytes);
+    const uint64_t pos = g_iso_files[fd].pos;
+    const int64_t result = nbytes ? ppu_iso_read(&g_iso, entry, pos, vm_base + buf, (size_t)nbytes) : 0;
+    const uint64_t count = result > 0 ? (uint64_t)result : 0;
+    g_iso_files[fd].pos = pos + count;
+    if (nread_ptr) vm_write64(nread_ptr, count);
+    ctx->gpr[3] = result < 0 ? (uint64_t)(int64_t)CELL_FS_EIO : CELL_OK;
+    return 1;
+}
+
 static void cellFsRead(ppu_context* ctx)
 {
     int fd          = (int)(uint32_t)ctx->gpr[3];
     uint32_t buf    = (uint32_t)ctx->gpr[4];
     uint64_t nbytes = ctx->gpr[5];
     uint32_t nread_ptr = (uint32_t)ctx->gpr[6];
-    if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    if (iso_read_fd(ctx, fd, buf, nbytes, nread_ptr)) return;
+    if (fd < 0 || fd >= FS_MAX) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    std::unique_lock<std::mutex> hold(g_fd_lock);
+    FILE* file = g_files[fd];
+    if (!file) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     uint64_t raw_nbytes = ctx->gpr[5];
-    const int64_t fpos_before = IF2_FS_TELL64(g_files[fd]);
+    const int64_t fpos_before = IF2_FS_TELL64(file);
     if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
     fs_prefault(buf, nbytes);
-    size_t n = fread(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);   /* raw bytes, no swap */
+    size_t n = fread(vm_base + buf, 1, (size_t)nbytes, file);   /* raw bytes, no swap */
     /* PS3_FSLOG_EOF=<fd>,<bytes>: report end-of-file past <bytes> on one descriptor.
      * The intro cinematic is 28 seconds and this port renders it at a few frames
      * a second, so it cannot be watched to its end -- truncating the stream makes
@@ -562,7 +916,7 @@ static void cellFsRead(ppu_context* ctx)
       if (wfd >= 0 && fd == wfd)
           fprintf(stderr, "[fsread] fd=%d want=%llu got=%zu pos=%lld\n",
                   fd, (unsigned long long)nbytes, n, (long long)fpos_before); }
-    if (getenv("PS3_FSLOG")) { static int _fd=0; if(_fd++<20) fprintf(stderr,"[FSDBG] fd=%d raw_nbytes=0x%llX clamped=0x%llX buf=0x%08X fpos_before=%lld n=%zu eof=%d err=%d\n", fd,(unsigned long long)raw_nbytes,(unsigned long long)nbytes,buf,(long long)fpos_before,n,feof(g_files[fd]),ferror(g_files[fd])); }
+    if (getenv("PS3_FSLOG")) { static int _fd=0; if(_fd++<20) fprintf(stderr,"[FSDBG] fd=%d raw_nbytes=0x%llX clamped=0x%llX buf=0x%08X fpos_before=%lld n=%zu eof=%d err=%d\n", fd,(unsigned long long)raw_nbytes,(unsigned long long)nbytes,buf,(long long)fpos_before,n,feof(file),ferror(file)); }
 #if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     if (getenv("PS3_FSLOG") && buf==0 && raw_nbytes>0x10000) { static int _b=0; if(_b++<2){ void* fr[30]; unsigned short nn=RtlCaptureStackBackTrace(0,30,fr,0); uintptr_t mb=(uintptr_t)GetModuleHandleA(0); fprintf(stderr,"[FSBT] null-buf read caller rvas:"); for(unsigned short i=0;i<nn&&i<16;i++) fprintf(stderr," %llX",(unsigned long long)((uintptr_t)fr[i]-mb)); fprintf(stderr,"\n"); } }
 #endif
@@ -603,9 +957,17 @@ static void cellFsWrite(ppu_context* ctx)
     uint32_t buf    = (uint32_t)ctx->gpr[4];
     uint64_t nbytes = ctx->gpr[5];
     uint32_t nwr_ptr = (uint32_t)ctx->gpr[6];
-    if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    if (fd < 0 || fd >= FS_MAX) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    std::unique_lock<std::mutex> hold(g_fd_lock);
+    if (g_iso_files[fd].entry) {
+        if (nwr_ptr) vm_write64(nwr_ptr, 0);
+        ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO;
+        return;
+    }
+    FILE* file = g_files[fd];
+    if (!file) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     fs_prefault(buf, nbytes);   /* kernel READS the buffer; same reserved-page trap */
-    size_t n = fwrite(vm_base + buf, 1, (size_t)nbytes, g_files[fd]);
+    size_t n = fwrite(vm_base + buf, 1, (size_t)nbytes, file);
     /* DIAGNOSTIC (PS3_FSLOG_BT=1): dump the guest back-chain when the game logs the
      * render-config failure, to locate setScreenRenderTargetInternal & the config obj. */
     if (getenv("PS3_FSLOG_BT") && buf && nbytes > 0 && nbytes < 4096 && vm_base) {
@@ -663,9 +1025,13 @@ static void fs_report_block_size(ppu_context* ctx, uint32_t sec_ptr, uint32_t bl
 static void cellFsFGetBlockSize(ppu_context* ctx)
 {
     int fd = (int)(uint32_t)ctx->gpr[3];
-    if (fd < 0 || fd >= FS_MAX || !g_files[fd]) {
-        ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO;
-        return;
+    if (fd < 0 || fd >= FS_MAX) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    {
+        std::lock_guard<std::mutex> hold(g_fd_lock);
+        if (!g_iso_files[fd].entry && !g_files[fd]) {
+            ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO;
+            return;
+        }
     }
     fs_report_block_size(ctx, (uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5]);
 }
@@ -677,18 +1043,48 @@ static void cellFsGetBlockSize(ppu_context* ctx)
     fs_report_block_size(ctx, (uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5]);
 }
 
+static int iso_lseek_fd(ppu_context* ctx, int fd, int64_t off, uint32_t wh,
+                        uint32_t pos_ptr)
+{
+    if (fd < 3 || fd >= FS_MAX) return 0;
+    std::lock_guard<std::mutex> pos_hold(g_iso_pos_lock[fd]);
+    std::lock_guard<std::mutex> fd_hold(g_fd_lock);
+    const ppu_iso_entry* entry = g_iso_files[fd].entry;
+    if (!entry) return 0;
+    const uint64_t base = wh == CELL_FS_SEEK_END ? entry->size
+                        : wh == CELL_FS_SEEK_CUR ? g_iso_files[fd].pos : 0;
+    uint64_t next;
+    if (off < 0) {
+        const uint64_t magnitude = (uint64_t)(-(off + 1)) + 1;
+        next = magnitude > base ? 0 : base - magnitude;
+    } else {
+        const uint64_t amount = (uint64_t)off;
+        next = amount > UINT64_MAX - base ? UINT64_MAX : base + amount;
+    }
+    g_iso_files[fd].pos = next;
+    if (pos_ptr) vm_write64(pos_ptr, next);
+    ctx->gpr[3] = CELL_OK;
+    return 1;
+}
+
 static void cellFsLseek(ppu_context* ctx)
 {
     int fd        = (int)(uint32_t)ctx->gpr[3];
     int64_t off   = (int64_t)ctx->gpr[4];
     uint32_t wh   = (uint32_t)ctx->gpr[5];
     uint32_t pos_ptr = (uint32_t)ctx->gpr[6];
-    if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    if (iso_lseek_fd(ctx, fd, off, wh, pos_ptr)) return;
     if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] lseek fd=%d off=%lld whence=%u  (by %s)\n", fd, (long long)off, wh, w); }
     int worigin = (wh == CELL_FS_SEEK_END) ? SEEK_END : (wh == CELL_FS_SEEK_CUR) ? SEEK_CUR : SEEK_SET;
-    IF2_FS_SEEK64(g_files[fd], off, worigin);
-    int64_t p = IF2_FS_TELL64(g_files[fd]);
+    int64_t p;
+    {
+        std::unique_lock<std::mutex> hold(g_fd_lock);
+        if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+        FILE* file = g_files[fd];
+        IF2_FS_SEEK64(file, off, worigin);
+        p = IF2_FS_TELL64(file);
+    }
     if (pos_ptr) vm_write64(pos_ptr, (uint64_t)p);
     ctx->gpr[3] = CELL_OK;
 }
@@ -718,6 +1114,19 @@ static void cellFsStat(ppu_context* ctx)
     char gpath[1024], hpath[1100];
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t sb = (uint32_t)ctx->gpr[4];
+    {
+        const ppu_iso_entry* entry = nullptr;
+        int is_dir = 0;
+        const int resolved = iso_resolve(gpath, &entry, &is_dir, nullptr, 0);
+        if (resolved > 0) {
+            if (sb) write_stat(sb, is_dir ? (CELL_FS_S_IFDIR | 0x1FF)
+                                          : (CELL_FS_S_IFREG | 0x1B6),
+                               is_dir ? 0 : entry->size);
+            ctx->gpr[3] = CELL_OK;
+            return;
+        }
+        if (resolved < 0) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return; }
+    }
     if (host_path(hpath, sizeof hpath, gpath) != 0) {
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT;
         return;
@@ -735,17 +1144,34 @@ static void cellFsStat(ppu_context* ctx)
     ctx->gpr[3] = CELL_OK;
 }
 
+static int iso_fstat_fd(ppu_context* ctx, int fd, uint32_t sb)
+{
+    if (fd < 3 || fd >= FS_MAX) return 0;
+    std::lock_guard<std::mutex> hold(g_fd_lock);
+    const ppu_iso_entry* entry = g_iso_files[fd].entry;
+    if (!entry) return 0;
+    if (sb) write_stat(sb, CELL_FS_S_IFREG | 0x1B6, entry->size);
+    ctx->gpr[3] = CELL_OK;
+    return 1;
+}
+
 static void cellFsFstat(ppu_context* ctx)
 {
     int fd      = (int)(uint32_t)ctx->gpr[3];
     uint32_t sb = (uint32_t)ctx->gpr[4];
-    if (fd < 0 || fd >= FS_MAX || !g_files[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    if (iso_fstat_fd(ctx, fd, sb)) return;
     if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] fstat fd=%d  (by %s)\n", fd, w); }
-    int64_t cur = IF2_FS_TELL64(g_files[fd]);
-    IF2_FS_SEEK64(g_files[fd], 0, SEEK_END);
-    int64_t sz = IF2_FS_TELL64(g_files[fd]);
-    IF2_FS_SEEK64(g_files[fd], cur, SEEK_SET);
+    if (fd < 0 || fd >= FS_MAX) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    std::unique_lock<std::mutex> hold(g_fd_lock);
+    FILE* file = g_files[fd];
+    if (!file) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    IF2_FS_LOCKFILE(file);
+    int64_t cur = IF2_FS_TELL64(file);
+    IF2_FS_SEEK64(file, 0, SEEK_END);
+    int64_t sz = IF2_FS_TELL64(file);
+    IF2_FS_SEEK64(file, cur, SEEK_SET);
+    IF2_FS_UNLOCKFILE(file);
     /* FS_FSTAT_CAP=<bytes>: DIAGNOSTIC. Report a smaller size than the file
      * has. You Don't Know Jack reads a 100 KB archive whole but only probes
      * (open/fstat/close) its 500 KB and 2.4 MB ones; if that branch is driven
@@ -768,6 +1194,21 @@ static void cellFsOpendir(ppu_context* ctx)
     char gpath[1024], hpath[1100];
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
     uint32_t fd_ptr = (uint32_t)ctx->gpr[4];
+    {
+        const ppu_iso_entry* entry = nullptr;
+        int is_dir = 0;
+        char normalized[PPU_ISO_PATH_MAX];
+        const int resolved = iso_resolve(gpath, &entry, &is_dir, normalized, sizeof normalized);
+        if (resolved > 0) {
+            if (!is_dir) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return; }
+            const int fd = fd_alloc_iso_dir(iso_get(), normalized, gpath, iso_image_name());
+            if (fd < 0) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+            if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
+            ctx->gpr[3] = CELL_OK;
+            return;
+        }
+        if (resolved < 0) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return; }
+    }
     if (host_path(hpath, sizeof hpath, gpath) != 0) {
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT;
         return;
@@ -775,12 +1216,51 @@ static void cellFsOpendir(ppu_context* ctx)
     DIR* d = opendir(hpath);
     if (getenv("PS3_FSLOG")) fprintf(stderr, "[fs] opendir '%s' -> %s\n", gpath, d ? "OK" : "ENOENT");
     if (!d) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return; }
-    int fd = fd_alloc_dir(d);
+    int fd = fd_alloc_dir(d, gpath, hpath, 0);
     if (fd < 0) { closedir(d); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
-    fd_note_open(fd, gpath, hpath, 0, FSFD_SD_NONE, 0);
-    g_dir_read[fd] = 0;
     if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
     ctx->gpr[3] = CELL_OK;
+}
+
+/* Write one CellFsDirent for an ISO entry. */
+static int iso_fill_dirent(uint32_t out, const ppu_iso_entry* entry)
+{
+    if (!vm_base || !entry || (ppu_vm_size && (uint64_t)out + 0x102 > ppu_vm_size)) return 0;
+    const char* name = strrchr(entry->path, '/');
+    name = name ? name + 1 : entry->path;
+    size_t length = strlen(name);
+    if (length > 255) length = 255;
+    vm_base[out] = entry->is_dir ? CELL_FS_TYPE_DIR : CELL_FS_TYPE_REG;
+    vm_base[out + 1] = (uint8_t)length;
+    memcpy(vm_base + out + 2, name, length);
+    vm_base[out + 2 + length] = 0;
+    return 1;
+}
+
+/* g_fd_lock is held by the caller for both ISO and host directory iteration. */
+static int iso_readdir(ppu_context* ctx, int fd, uint32_t dirent, uint32_t nread_ptr)
+{
+    iso_dir_slot& slot = g_iso_dirs[fd];
+    if (!slot.used) {
+        if (nread_ptr) vm_write64(nread_ptr, 0);
+        ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO;
+        return 1;
+    }
+    if (slot.idx >= slot.count) {
+        if (nread_ptr) vm_write64(nread_ptr, 0);
+        ctx->gpr[3] = CELL_OK;
+        return 1;
+    }
+    if (!iso_fill_dirent(dirent, slot.items[slot.idx])) {
+        if (nread_ptr) vm_write64(nread_ptr, 0);
+        ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO;
+        return 1;
+    }
+    ++slot.idx;
+    ++g_dir_read[fd];
+    if (nread_ptr) vm_write64(nread_ptr, 0x102);
+    ctx->gpr[3] = CELL_OK;
+    return 1;
 }
 
 /* CellFsDirent: d_type(1) d_namlen(1) d_name[256]; total 0x102. */
@@ -789,8 +1269,12 @@ static void cellFsReaddir(ppu_context* ctx)
     int fd          = (int)(uint32_t)ctx->gpr[3];
     uint32_t dirent = (uint32_t)ctx->gpr[4];
     uint32_t nread_ptr = (uint32_t)ctx->gpr[5];
-    if (fd < 0 || fd >= FS_MAX || !g_dirs[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
-    struct dirent* e = readdir(g_dirs[fd]);
+    if (fd < 0 || fd >= FS_MAX) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    std::unique_lock<std::mutex> hold(g_fd_lock);
+    if (g_iso_dirs[fd].used) { iso_readdir(ctx, fd, dirent, nread_ptr); return; }
+    DIR* directory = g_dirs[fd];
+    if (!directory) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+    struct dirent* e = readdir(directory);
     if (!e) { if (nread_ptr) vm_write64(nread_ptr, 0); ctx->gpr[3] = CELL_OK; return; }
     char full[1300]; IF2_STAT_T st;
     snprintf(full, sizeof full, "%s/%s", g_fd_hpath[fd], e->d_name);
@@ -806,6 +1290,38 @@ static void cellFsReaddir(ppu_context* ctx)
     ctx->gpr[3] = CELL_OK;
 }
 
+/* g_fd_lock is held by the caller. */
+static int iso_getdents(ppu_context* ctx, int fd, uint32_t entries,
+                        uint32_t bytes, uint32_t count_ptr)
+{
+    iso_dir_slot& slot = g_iso_dirs[fd];
+    if (!slot.used) {
+        if (count_ptr) vm_write32(count_ptr, 0);
+        ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO;
+        return 1;
+    }
+    uint32_t count = 0;
+    int failed = 0;
+    while (count < bytes / 0x138 && slot.idx < slot.count) {
+        const uint64_t out64 = (uint64_t)entries + (uint64_t)count * 0x138;
+        if (out64 > UINT32_MAX || !vm_base ||
+            (ppu_vm_size && out64 + 0x138 > ppu_vm_size)) { failed = 1; break; }
+        const uint32_t out = (uint32_t)out64;
+        const ppu_iso_entry* entry = slot.items[slot.idx];
+        memset(vm_base + out, 0, 0x138);
+        write_stat(out, entry->is_dir ? (CELL_FS_S_IFDIR | 0x1FF)
+                                      : (CELL_FS_S_IFREG | 0x1B6),
+                   entry->is_dir ? 0 : entry->size);
+        if (!iso_fill_dirent(out + 0x34, entry)) { failed = 1; break; }
+        ++slot.idx;
+        ++g_dir_read[fd];
+        ++count;
+    }
+    if (count_ptr) vm_write32(count_ptr, count);
+    ctx->gpr[3] = failed ? (uint64_t)(int64_t)CELL_FS_EIO : CELL_OK;
+    return 1;
+}
+
 /* cellFsGetDirectoryEntries(fd, CellFsDirectoryEntry* entries, u32 entries_size, u32* data_count): the
  * next entries_size / 0x138 entries of an open directory, each a CellFsStat (0x34, write_stat's layout)
  * then a CellFsDirent (0x102) padded to 0x138; *data_count = how many were written, 0 at the end.
@@ -818,11 +1334,15 @@ static void cellFsGetDirectoryEntries(ppu_context* ctx)
     uint32_t entries   = (uint32_t)ctx->gpr[4];
     uint32_t size      = (uint32_t)ctx->gpr[5];
     uint32_t count_ptr = (uint32_t)ctx->gpr[6];
-    if (fd < 0 || fd >= FS_MAX || !g_dirs[fd]) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EBADF; return; }
+    if (fd < 0 || fd >= FS_MAX) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EBADF; return; }
+    std::unique_lock<std::mutex> hold(g_fd_lock);
+    if (g_iso_dirs[fd].used) { iso_getdents(ctx, fd, entries, size, count_ptr); return; }
+    DIR* directory = g_dirs[fd];
+    if (!directory) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EBADF; return; }
     const uint32_t kEntry = 0x138, max = size / kEntry;
     uint32_t n = 0;
     while (n < max) {
-        struct dirent* e = readdir(g_dirs[fd]);
+        struct dirent* e = readdir(directory);
         if (!e) break;
         char full[1300]; IF2_STAT_T st;
         snprintf(full, sizeof full, "%s/%s", g_fd_hpath[fd], e->d_name);
@@ -875,8 +1395,18 @@ static void sceNpDrmIsAvailable2(ppu_context* ctx) { npdrm_is_available(ctx, "sc
 
 static void cellFsClosedir(ppu_context* ctx)
 {
-    int fd = (int)(uint32_t)ctx->gpr[3];
-    if (fd >= 0 && fd < FS_MAX && g_dirs[fd]) { closedir(g_dirs[fd]); g_dirs[fd] = nullptr; }
+    const int fd = (int)(uint32_t)ctx->gpr[3];
+    DIR* directory = nullptr;
+    if (fd >= 3 && fd < FS_MAX) {
+        std::lock_guard<std::mutex> hold(g_fd_lock);
+        directory = g_dirs[fd];
+        g_dirs[fd] = nullptr;
+        iso_dir_release_locked(fd);
+        g_fd_path[fd][0] = 0;
+        g_fd_hpath[fd][0] = 0;
+        g_dir_read[fd] = 0;
+    }
+    if (directory) closedir(directory);
     ctx->gpr[3] = CELL_OK;
 }
 
@@ -913,6 +1443,7 @@ static void cellFsMkdir(ppu_context* ctx)
 {
     char gpath[1024], hpath[1100];
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+    if (iso_write_refused(gpath)) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     if (host_path(hpath, sizeof hpath, gpath) != 0) {
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO;
         return;
@@ -925,6 +1456,7 @@ static void cellFsRmdir(ppu_context* ctx)
 {
     char gpath[1024], hpath[1100];
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+    if (iso_write_refused(gpath)) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     if (host_path(hpath, sizeof hpath, gpath) != 0 || IF2_HOST_RMDIR(hpath) != 0) {
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO;
         return;
@@ -935,6 +1467,7 @@ static void cellFsUnlink(ppu_context* ctx)
 {
     char gpath[1024], hpath[1100];
     guest_strcpy(gpath, (uint32_t)ctx->gpr[3], sizeof gpath);
+    if (iso_write_refused(gpath)) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT; return; }
     if (host_path(hpath, sizeof hpath, gpath) != 0 || IF2_HOST_UNLINK(hpath) != 0) {
         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_ENOENT;
         return;
@@ -944,7 +1477,10 @@ static void cellFsUnlink(ppu_context* ctx)
 static void cellFsFsync(ppu_context* ctx)
 {
     int fd = (int)(uint32_t)ctx->gpr[3];
-    if (fd >= 0 && fd < FS_MAX && g_files[fd]) fflush(g_files[fd]);
+    if (fd >= 0 && fd < FS_MAX) {
+        std::lock_guard<std::mutex> hold(g_fd_lock);
+        if (g_files[fd]) fflush(g_files[fd]);
+    }
     ctx->gpr[3] = CELL_OK;
 }
 /* File-area preallocation (LBP cache warm-up spams this): host filesystems
@@ -982,6 +1518,7 @@ static uint64_t guest_be64(uint32_t a)
 
 /* The id the next AIO request is handed (the guest holds the ids; FSFD saves it). */
 static int32_t s_aio_next_id = 1;
+static std::mutex g_aio_id_lock;
 
 static void cellFsAioInit(ppu_context* ctx)   { ctx->gpr[3] = CELL_OK; }
 static void cellFsAioFinish(ppu_context* ctx) { ctx->gpr[3] = CELL_OK; }
@@ -990,30 +1527,65 @@ static void cellFsAioFinish(ppu_context* ctx) { ctx->gpr[3] = CELL_OK; }
  * done", which is exactly true here. */
 static void cellFsAioCancel(ppu_context* ctx) { ctx->gpr[3] = CELL_OK; }
 
+/* Absolute read on an ISO descriptor.  The mount owns the entry for the whole
+ * process lifetime; g_fd_lock also keeps close from clearing the slot during
+ * the read.  The sequential position is deliberately not touched. */
+static int iso_aio_read(int fd, uint32_t buf, uint64_t offset, uint64_t* size,
+                        size_t* count, int32_t* error)
+{
+    if (fd < 3 || fd >= FS_MAX) return 0;
+    std::lock_guard<std::mutex> hold(g_fd_lock);
+    const ppu_iso_entry* entry = g_iso_files[fd].entry;
+    if (!entry) return 0;
+    if (ppu_vm_size) {
+        if (buf >= ppu_vm_size) *size = 0;
+        else if (*size > (uint64_t)ppu_vm_size - buf) *size = (uint64_t)ppu_vm_size - buf;
+    }
+    if (*size > (uint64_t)SIZE_MAX) *size = (uint64_t)SIZE_MAX;
+    fs_prefault(buf, *size);
+    const int64_t result = *size ? ppu_iso_read(&g_iso, entry, offset, vm_base + buf, (size_t)*size) : 0;
+    *count = result > 0 ? (size_t)result : 0;
+    *error = result < 0 ? CELL_FS_EIO : CELL_OK;
+    return 1;
+}
+
 static void cellFsAioRead(ppu_context* ctx)
 {
     uint32_t aio    = (uint32_t)ctx->gpr[3];
     uint32_t id_ptr = (uint32_t)ctx->gpr[4];
     uint32_t cb_opd = (uint32_t)ctx->gpr[5];
 
-    int      fd     = (int)guest_be32(aio + 0x00);
-    uint64_t offset = guest_be64(aio + 0x08);
-    uint32_t buf    = guest_be32(aio + 0x10);
-    uint64_t size   = guest_be64(aio + 0x18);
+    const int fd = (int)guest_be32(aio + 0x00);
+    const uint64_t offset = guest_be64(aio + 0x08);
+    const uint32_t buf = guest_be32(aio + 0x10);
+    uint64_t size = guest_be64(aio + 0x18);
 
-    int32_t id = s_aio_next_id++;
+    int32_t id;
+    { std::lock_guard<std::mutex> hold(g_aio_id_lock); id = s_aio_next_id++; }
     if (id_ptr) vm_write32(id_ptr, (uint32_t)id);
 
     size_t n = 0;
     int32_t err = CELL_FS_ENOENT;
-    if (fd >= 0 && fd < FS_MAX && g_files[fd]) {
-        if (ppu_vm_size && (uint64_t)buf + size > ppu_vm_size) size = ppu_vm_size - buf;
-        fs_prefault(buf, size);
-        /* AIO reads are absolute -- they do not disturb the fd's own file
-         * position, and the guest interleaves them freely across threads. */
-        if (HOST_FSEEK64(g_files[fd], offset) == 0)
-            n = fread(vm_base + buf, 1, (size_t)size, g_files[fd]);
-        err = CELL_OK;
+    if (!iso_aio_read(fd, buf, offset, &size, &n, &err)) {
+        std::unique_lock<std::mutex> hold(g_fd_lock);
+        FILE* file = (fd >= 0 && fd < FS_MAX) ? g_files[fd] : nullptr;
+        if (file) {
+            if (ppu_vm_size) {
+                if (buf >= ppu_vm_size) size = 0;
+                else if (size > (uint64_t)ppu_vm_size - buf) size = (uint64_t)ppu_vm_size - buf;
+            }
+            if (size > (uint64_t)SIZE_MAX) size = (uint64_t)SIZE_MAX;
+            fs_prefault(buf, size);
+            /* The descriptor lock keeps close from freeing the stream; the
+             * stream lock covers the whole seek/read/restore sequence. */
+            IF2_FS_LOCKFILE(file);
+            const int64_t position = IF2_FS_TELL64(file);
+            if (HOST_FSEEK64(file, offset) == 0)
+                n = fread(vm_base + buf, 1, (size_t)size, file);
+            if (position >= 0) IF2_FS_SEEK64(file, position, SEEK_SET);
+            IF2_FS_UNLOCKFILE(file);
+            err = CELL_OK;
+        }
     }
     if (getenv("PS3_FSLOG"))
         fprintf(stderr, "[fs] aio read id=%d fd=%d off=%llu size=%llu -> %zu\n",
@@ -1030,6 +1602,9 @@ static void cellFsAioRead(ppu_context* ctx)
  * arrays are consistent. Nothing in flight to save: AIO completes inline. */
 static int ppu_fs_ss_slot(int i, fsfd_ent* e)
 {
+    /* ISO entries need the mount and entry identity, not a host FILE*.  The
+     * eligibility check below refuses a snapshot while one is open. */
+    if (iso_slot_busy(i)) return 0;
     if (g_files[i]) {
         e->wr    = g_fd_wr[i];
         e->flags = g_fd_flags[i];
@@ -1046,6 +1621,17 @@ static int ppu_fs_ss_slot(int i, fsfd_ent* e)
     e->path      = g_fd_path[i];
     e->host_path = g_fd_hpath[i];
     return 1;
+}
+
+static int ppu_fs_ss_iso_open(char* what, unsigned n)
+{
+    for (int i = 3; i < FS_MAX; ++i) {
+        if (iso_slot_busy(i)) {
+            snprintf(what, n, "%s", g_fd_path[i][0] ? g_fd_path[i] : "disc image descriptor");
+            return 1;
+        }
+    }
+    return 0;
 }
 
 /* A LOAD (fsfd_ss.inc): where cellFsOpen / cellFsOpendir resolve a guest
@@ -1107,6 +1693,9 @@ static void ppu_fs_ss_teardown(void)
     for (int i = 0; i < FS_MAX; i++) {
         if (g_files[i]) fclose(g_files[i]);
         if (g_dirs[i]) closedir(g_dirs[i]);
+        if (g_iso_dirs[i].used) free((void*)g_iso_dirs[i].items);
+        g_iso_files[i] = iso_file_slot{nullptr, 0};
+        g_iso_dirs[i] = iso_dir_slot{nullptr, 0, 0, 0};
     }
     memset(g_files, 0, sizeof g_files);
     memset(g_dirs, 0, sizeof g_dirs);
@@ -1124,7 +1713,7 @@ static void ppu_fs_ss_teardown(void)
 static int ppu_fs_ss_put(const fsfd_put* p, FILE* fp, char* why, size_t n)
 {
     const int fd = p->fd;
-    if (g_files[fd] || g_dirs[fd]) {
+    if (g_files[fd] || g_dirs[fd] || iso_slot_busy(fd)) {
         if (fp) fclose(fp);
         snprintf(why, n, "fd %d is taken", fd);
         return -1;
@@ -1171,7 +1760,11 @@ namespace { const int ppu_fs_ss_part_reg = fsfd_ss_add_part(&k_ppu_fs_part); }
 
 extern "C" void ppu_fs_register(void)
 {
-    { static int added; if (!added) { added = 1; ss_add_check(SS_REASON_FILE_WRITE, ppu_fs_ss_write_open); } }
+    { static int added; if (!added) {
+        added = 1;
+        ss_add_check(SS_REASON_FILE_WRITE, ppu_fs_ss_write_open);
+        ss_add_check(SS_REASON_SECTION, ppu_fs_ss_iso_open);
+    } }
     ps3_hle_register_ctx(ps3_compute_nid("cellFsOpen"),     "cellFsOpen",     cellFsOpen);
     /* Register by the literal import NID: LBP imports 0xB1840B53 for
      * cellFsSdataOpen, which ps3_compute_nid("cellFsSdataOpen") does NOT match
