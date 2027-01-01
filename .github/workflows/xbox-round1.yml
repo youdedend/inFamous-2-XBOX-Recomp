@@ -329,6 +329,11 @@ jobs:
               ForEach-Object { $_.Trim().ToLowerInvariant() })
             $linkDepText = ($linkDlls -join ', ').Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
             Write-Host ("::notice title=if2_uwp_runtime_link_check dependencies::" + $linkDepText)
+            if ($linkDlls -contains 'user32.dll') {
+              $u32 = (& dumpbin.exe /imports:user32.dll $linkExe.FullName | Select-Object -First 60) -join "`n"
+              $u32 = $u32.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Host ("::error title=user32.dll imports::" + $u32)
+            }
             python scripts/xbox_preflight_audit.py --root . --dumpbin $linkLog
             if ($LASTEXITCODE -ne 0) {
               throw "Desktop import audit failed on if2_uwp_runtime_link_check.exe (exit $LASTEXITCODE)"
