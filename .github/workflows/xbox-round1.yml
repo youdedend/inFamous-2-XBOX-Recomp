@@ -288,7 +288,7 @@ jobs:
           $buildLog = Join-Path $PWD 'build-uwp-build.log'
           if (Test-Path $buildLog) {
             $lines = Get-Content -LiteralPath $buildLog
-            $errors = @($lines | Where-Object { $_ -match 'error:|fatal error|undefined reference|error LNK|unknown argument' })
+            $errors = @($lines | Where-Object { $_ -match 'error:|fatal error|undefined reference|error LNK|lld-link: error' })
             if ($errors.Count -eq 0) { $errors = @($lines | Select-Object -Last 100) }
             $details = ($errors | Select-Object -First 120) -join "`n"
             $details = $details.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')

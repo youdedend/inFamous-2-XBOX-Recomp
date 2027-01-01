@@ -929,7 +929,7 @@ private:
         }
 
         If2GuestLaunchConfig cfg{};
-        cfg.core_window = winrt::get_unknown(m_window);
+        cfg.core_window = winrt::get_abi(m_window);
         if (m_window) {
             const auto bounds = m_window.Bounds();
             cfg.width = std::max(1u, (uint32_t)std::lround(bounds.Width));
