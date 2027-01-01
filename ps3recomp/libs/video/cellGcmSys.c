@@ -3182,9 +3182,13 @@ static void gcm_vsync_pace(void)
         ph = f.QuadPart / 2000;                                  /* release 0.5 ms after the vblank */
         tmr = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         if (!tmr) tmr = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
+#ifdef PS3RECOMP_UWP
+        const DWORD hz = 60u;
+#else
         DEVMODEA dm; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
         const DWORD hz = (EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
                          ? dm.dmDisplayFrequency : 60u;
+#endif
         per_fb = f.QuadPart / (LONGLONG)hz;
         const char* e = getenv("FRAME_LIMIT_LOG");
         logon = (e && *e && *e != '0') ? 1 : 0;
