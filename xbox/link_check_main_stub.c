@@ -43,8 +43,14 @@ void vm_write16(uint32_t addr, uint16_t v) { (void)addr; (void)v; }
 void vm_write32(uint32_t addr, uint32_t v) { (void)addr; (void)v; }
 void vm_write64(uint32_t addr, uint64_t v) { (void)addr; (void)v; }
 
+extern int cellAudioInit(void);
+extern int rsx_d3d12_backend_init(uint32_t w, uint32_t h);
+
 int ps3_app_main(int argc, char** argv) {
-    (void)argc;
     (void)argv;
+    if (argc == -999) {
+        (void)cellAudioInit();
+        (void)rsx_d3d12_backend_init(1280, 720);
+    }
     return 0;
 }

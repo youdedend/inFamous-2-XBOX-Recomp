@@ -324,20 +324,20 @@ jobs:
             & dumpbin.exe /dependents $linkExe.FullName | Out-File $linkLog -Encoding ascii
             if ($LASTEXITCODE -ne 0) { throw "dumpbin failed on if2_uwp_runtime_link_check.exe (exit $LASTEXITCODE)" }
             Get-Content -LiteralPath $linkLog | ForEach-Object { Write-Host $_ }
+            $linkDlls = @(Get-Content -LiteralPath $linkLog |
+              Where-Object { $_ -match '^\s*[A-Za-z0-9][A-Za-z0-9_.+-]*\.dll\s*$' } |
+              ForEach-Object { $_.Trim().ToLowerInvariant() })
+            $linkDepText = ($linkDlls -join ', ').Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Host ("::notice title=if2_uwp_runtime_link_check dependencies::" + $linkDepText)
             python scripts/xbox_preflight_audit.py --root . --dumpbin $linkLog
             if ($LASTEXITCODE -ne 0) {
               throw "Desktop import audit failed on if2_uwp_runtime_link_check.exe (exit $LASTEXITCODE)"
             }
-            $linkDlls = @(Get-Content -LiteralPath $linkLog |
-              Where-Object { $_ -match '^\s*[A-Za-z0-9][A-Za-z0-9_.+-]*\.dll\s*$' } |
-              ForEach-Object { $_.Trim().ToLowerInvariant() })
             foreach ($req in @('xaudio2_9.dll', 'd3d12.dll', 'd3dcompiler_47.dll')) {
               if ($linkDlls -notcontains $req) {
                 throw "if2_uwp_runtime_link_check.exe missing required UWP runtime import: $req (found: $($linkDlls -join ', '))"
               }
             }
-            $linkDepText = ($linkDlls -join ', ').Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
-            Write-Host ("::notice title=if2_uwp_runtime_link_check dependencies::" + $linkDepText)
           }
 
       - name: Package unsigned MSIX
