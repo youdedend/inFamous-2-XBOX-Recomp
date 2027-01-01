@@ -732,6 +732,10 @@ static LONG WINAPI vm_commit_veh(EXCEPTION_POINTERS* ep)
 }
 #endif
 
+#if defined(_WIN32) && defined(PS3RECOMP_UWP)
+#include "vm.h"
+#endif
+
 static bool alloc_guest_vm(void)
 {
 #if defined(_WIN32) && defined(PS3RECOMP_UWP)

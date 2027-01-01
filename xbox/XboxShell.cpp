@@ -9,6 +9,9 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#if defined(_WIN32) && defined(PS3RECOMP_UWP) && !defined(WINAPI_FAMILY)
+#define WINAPI_FAMILY WINAPI_FAMILY_APP
+#endif
 
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
