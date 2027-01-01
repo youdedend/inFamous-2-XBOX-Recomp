@@ -27,6 +27,12 @@ void ppu_log_host_chain(void) {}
 int  ppu_guest_callstack(void* ctx, uint32_t* out, int max) {
     (void)ctx; (void)out; (void)max; return 0;
 }
+void ppu_guard_page(uint32_t ea) { (void)ea; }
+uint32_t ps3_spu_image_source_ea(uint32_t ls_ea) { (void)ls_ea; return 0; }
+uint32_t ppu_guest_caller(void) { return 0; }
+void ps3_hle_register_ctx(void* ctx) { (void)ctx; }
+void ppu_resv_register(void* ctx) { (void)ctx; }
+void lbp_breadcrumb_dump(void) {}
 
 uint8_t  vm_read8(uint32_t addr)  { (void)addr; return 0; }
 uint16_t vm_read16(uint32_t addr) { (void)addr; return 0; }
