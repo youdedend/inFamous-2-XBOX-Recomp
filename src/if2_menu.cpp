@@ -1410,6 +1410,7 @@ void msgbox_done(ppu_context* ctx)
     fprintf(stderr, "[menu] Quit Game message box: %s (result %u)\n", r == kYes ? "Yes -- closing the game" : "No", r);
     fflush(stderr);
     if (r != kYes) return;
+#ifndef PS3RECOMP_UWP
     const DWORD pid = GetCurrentProcessId();
     for (HWND w = nullptr; (w = FindWindowExA(nullptr, w, "ps3recomp_d3d12", nullptr)) != nullptr;) {
         DWORD wp = 0;
@@ -1420,6 +1421,11 @@ void msgbox_done(ppu_context* ctx)
         }
     }
     fprintf(stderr, "[menu] no game window to close\n");
+#else
+    /* XboxShell owns CoreWindow close/lifecycle events; there is no HWND to
+     * find or message from this guest callback. */
+    fprintf(stderr, "[menu] quit requested; XboxShell owns CoreWindow close\n");
+#endif
 }
 
 /* ---- MENU_TRACE=1 (diag): every call of the menu natives the scripts make, with this / args / result ---- */

@@ -40,6 +40,12 @@ extern "C" {
  * Returns 0 on success, -1 on failure. */
 int rsx_d3d12_backend_init(u32 width, u32 height, const char* title);
 
+/* UWP: hand the shell's CoreWindow (an IUnknown pointer) to the backend.
+ * The shell calls this on its UI thread before starting the frame clock. */
+void rsx_d3d12_backend_set_core_window(void* core_window);
+/* Ask the frame clock to stop after XboxShell receives a CoreWindow close. */
+void rsx_d3d12_backend_request_quit(void);
+
 /* Shut down the D3D12 backend and release all resources. */
 void rsx_d3d12_backend_shutdown(void);
 

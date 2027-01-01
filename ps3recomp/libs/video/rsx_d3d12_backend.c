@@ -58,8 +58,10 @@ static void tp_batch_hook(void);   /* tc_batch_begin -> the packs (with the othe
 #include "rsx_res_census.h"  /* RSX_RES_DRYRUN: the surface census (rs_census_batch) */
 #include "rsx_res_pass.h"    /* RES_SCALE: present resample, pick resolve */
 #include "rsx_upscale.h"     /* the window-sized present: kernels, the swap-chain decision, VRR (up_*, pm_*) */
+#ifndef PS3RECOMP_UWP
 #include <winternl.h>         /* NTSTATUS for d3dkmthk.h */
 #include <d3dkmthk.h>         /* [present]: D3DKMTQueryStatistics (gdi32, loaded at run time) */
+#endif
 #include "rsx_postfx.h"      /* PC anti-aliasing / sharpening: the passes (pfx_*) */
 #include "../../runtime/platform/chain_trace.h"   /* CHAIN_TRACE stamps (runtime/syscalls/sys_timer.c) */
 #include "ps3emu/options.h"  /* RES_SCALE: the store's render_scale row (rs_cfg) */
@@ -158,6 +160,10 @@ static __declspec(thread) int t_rt_render;   /* 1 on the render thread */
  * -----------------------------------------------------------------------*/
 static const char* sc_dir(void)
 {
+#ifdef PS3RECOMP_UWP
+    /* AppContainer shader cache I/O is disabled; sc_build compiles directly. */
+    return NULL;
+#else
     static char dir[MAX_PATH + 32];
     static int state = -1;                       /* -1 unknown, 0 off, 1 on */
     if (state < 0) {
@@ -178,6 +184,7 @@ static const char* sc_dir(void)
         }
     }
     return state ? dir : NULL;
+#endif
 }
 
 #include "rsx_shader_async.h"   /* sc_path / sc_file_read / sc_build and the compile workers */
@@ -213,6 +220,9 @@ static const char* sc_dir(void)
  * -----------------------------------------------------------------------*/
 static int sc_async_on(void)
 {
+#ifdef PS3RECOMP_UWP
+    return 0;
+#else
     if (s_scp.on >= 0) return s_scp.on;
     s_scp.on = 0;
     const char* e = getenv("SHADER_ASYNC");
@@ -224,6 +234,7 @@ static int sc_async_on(void)
     if (!sc_pool_start(n)) return 0;
     printf("[shader] %d compile worker(s) (SHADER_THREADS), below-normal priority\n", s_scp.threads);
     return 1;
+#endif
 }
 
 /* dxname (48 bytes, may be NULL): the cache file's name, "" without the cache
@@ -725,6 +736,9 @@ typedef struct {
 typedef struct {
     /* Window */
     HWND hwnd;
+#ifdef PS3RECOMP_UWP
+    IUnknown* core_window;       /* shell-owned CoreWindow, captured on the UI thread */
+#endif
     u32  width;
     u32  height;
     int  window_closed;
@@ -1346,6 +1360,7 @@ static u32    s_lock_n  = 0;
  * always armed. Set: armed from the first poll (at most every 250 ms) that
  * finds the file, which is then deleted, so a script or a person can capture
  * the exact moment a glitch is on screen: `echo > <path>`. */
+#ifndef PS3RECOMP_UWP
 static int rsx_capfile_armed(void)
 {
     static int st = -1;                 /* -1 unknown, 0 waiting, 1 armed */
@@ -1371,14 +1386,26 @@ static int rsx_capfile_armed(void)
     }
     return 1;
 }
+#else
+static int rsx_capfile_armed(void) { return 0; }
+#endif
 
-#include "cellPad.h"   /* cellPad_host_window_*: keyboard/mouse pad input */
 #include "ps3emu/options.h"    /* the settings store: options.ini, live display/vsync/AF/brightness */
-#include "ps3emu/overlay.h"    /* the in-game options overlay's public side (window menu hooks) */
-#include "ovl.h"               /* the in-game options overlay (F1 / PS button) */
 #include "display_cfg.h"
 #include "rsx_display.h"
+#ifndef PS3RECOMP_UWP
+#include "cellPad.h"   /* cellPad_host_window_*: keyboard/mouse pad input */
+#include "ps3emu/overlay.h"    /* the in-game options overlay's public side (window menu hooks) */
+#include "ovl.h"               /* the in-game options overlay (F1 / PS button) */
 #include "rsx_winmenu.h"   /* the menu bar (File / Save / Load / View), window hotkeys, notices */
+#else
+/* CoreWindow has no desktop overlay, window menu, or Win32 pad hook. */
+#define ovl_backbuffer_wanted() (0)
+#define ovl_backbuffer_pass(...) ((void)0)
+#define ovl_note_present() ((void)0)
+#define ovl_shutdown() ((void)0)
+#define rsx_winmenu_fps(...) ((void)0)
+#endif
 
 /* ---------------------------------------------------------------------------
  * Window: display.ini, aspect-correct presentation, borderless fullscreen
@@ -1413,20 +1440,24 @@ static int rsx_capfile_armed(void)
  * were without it. Borderless fullscreen takes it off and puts it back.
  * -----------------------------------------------------------------------*/
 
+#ifndef PS3RECOMP_UWP
 #ifndef WM_DPICHANGED
 #define WM_DPICHANGED 0x02E0
 #endif
 #define WM_APP_DISP_LAYOUT   (WM_APP + 0x2D15)       /* re-lay the view out */
 #define DISP_MODAL_TIMER_ID  ((UINT_PTR)0x44495350)  /* frame clock during size/move/menu loops */
+#endif
 
 static DisplayCfg      s_dcfg;
 static volatile LONG   s_dcfg_ready;                 /* 0 not loaded, 1 loading, 2 ready */
 static volatile LONG   s_content_aspect_u;           /* content aspect * 1e6; 0 = buffer aspect */
+#ifndef PS3RECOMP_UWP
 static HWND            s_view_hwnd;                  /* owns the swap chain (NULL: the top-level does) */
 static RECT            s_view_rc;                    /* its rectangle in the client area */
-static int             s_fullscreen;                 /* borderless fullscreen active */
 static LONG            s_saved_style;
 static WINDOWPLACEMENT s_saved_wp;
+#endif
+static int             s_fullscreen;                 /* desktop borderless fullscreen active */
 static void          (*s_modal_tick)(void);          /* rsx_d3d12_backend_set_modal_tick */
 static int             s_modal_depth, s_in_modal_tick;
 
@@ -1446,6 +1477,7 @@ static int dcfg_read_file(const char* path, int* errs)
     return 1;
 }
 
+#ifndef PS3RECOMP_UWP
 /* Per-monitor DPI awareness (v2), before the process's first window: client
  * sizes, the monitor rectangle and the cursor clip are then real pixels, a
  * 2560x1080 fullscreen window is 2560x1080, and Windows does not bitmap-scale
@@ -1479,6 +1511,8 @@ static BOOL CALLBACK disp_list_mon(HMONITOR m, HDC dc, LPRECT r, LPARAM lp)
     return TRUE;
 }
 
+#endif /* !PS3RECOMP_UWP */
+
 static void dcfg_load(void)
 {
     char src[MAX_PATH + 64];
@@ -1491,6 +1525,7 @@ static void dcfg_load(void)
             else printf("[display] DISPLAY_CONFIG=%s: cannot open it, using the defaults\n", pc);
         }
     } else {
+#ifndef PS3RECOMP_UWP
         char exe_ini[MAX_PATH];
         DWORD n = GetModuleFileNameA(NULL, exe_ini, MAX_PATH);
         char* slash = (n && n < MAX_PATH) ? strrchr(exe_ini, '\\') : NULL;
@@ -1503,6 +1538,7 @@ static void dcfg_load(void)
                 snprintf(src, sizeof src, "%s", cand[i]);
             break;
         }
+#endif
     }
     {   /* config\options.ini's [display] section (include/ps3emu/options.h):
          * over the file, under DISPLAY_CFG and RSX_*; "" without one. */
@@ -1529,9 +1565,11 @@ static void dcfg_load(void)
     printf("[display] settings from %s%s:", src, errs ? " (bad lines skipped, see above)" : "");
     for (int i = 0; i < s_dcfg.n; i++) printf(" %s=%s", s_dcfg.key[i], s_dcfg.val[i]);
     printf("%s\n", s_dcfg.n ? "" : " (none)");
+#ifndef PS3RECOMP_UWP
     disp_dpi_aware();
     int idx = 0;
     EnumDisplayMonitors(NULL, NULL, disp_list_mon, (LPARAM)&idx);
+#endif
     fflush(stdout);
 }
 
@@ -1548,6 +1586,7 @@ static void dcfg_ensure(void)
     while (InterlockedCompareExchange(&s_dcfg_ready, 2, 2) != 2) Sleep(1);
 }
 
+#ifndef PS3RECOMP_UWP
 typedef struct { int want, idx; HMONITOR found; } DispMonPick;
 static BOOL CALLBACK disp_pick_mon(HMONITOR m, HDC dc, LPRECT r, LPARAM lp)
 {
@@ -1613,6 +1652,8 @@ static void disp_adjust_rect(RECT* r, DWORD style, BOOL menu, UINT dpi)
     AdjustWindowRect(r, style, menu);
 }
 
+#endif /* !PS3RECOMP_UWP */
+
 static double disp_content_aspect(void)
 {
     LONG v = s_content_aspect_u;
@@ -1620,6 +1661,7 @@ static double disp_content_aspect(void)
     return (s_d3d.width && s_d3d.height) ? (double)s_d3d.width / (double)s_d3d.height : 16.0 / 9.0;
 }
 
+#ifndef PS3RECOMP_UWP
 /* Put the view on the largest content-aspect rectangle of the client area. */
 static void disp_layout(HWND top)
 {
@@ -1946,6 +1988,8 @@ static HWND create_window(u32 width, u32 height, const char* title)
     return h;
 }
 
+#endif /* !PS3RECOMP_UWP */
+
 const char* rsx_display_cfg_get(const char* key)
 {
     dcfg_ensure();
@@ -1959,6 +2003,7 @@ void rsx_display_cfg_set(const char* key, const char* value)
         printf("[display] too many settings, %s ignored\n", key);
 }
 
+#ifndef PS3RECOMP_UWP
 double rsx_display_target_aspect(int* w, int* h)
 {
     dcfg_ensure();
@@ -1972,19 +2017,46 @@ double rsx_display_target_aspect(int* w, int* h)
     if (h) *h = mh;
     return mh > 0 ? (double)mw / (double)mh : 0.0;
 }
+#else
+double rsx_display_target_aspect(int* w, int* h)
+{
+    if (w) *w = (int)s_d3d.width;
+    if (h) *h = (int)s_d3d.height;
+    return s_d3d.height ? (double)s_d3d.width / (double)s_d3d.height : 0.0;
+}
+#endif
 
 void rsx_display_set_content_aspect(double aspect)
 {
     const LONG v = (aspect > 0.0 && aspect < 100.0) ? (LONG)(aspect * 1e6 + 0.5) : 0;
     InterlockedExchange(&s_content_aspect_u, v);
+#ifndef PS3RECOMP_UWP
     HWND h = s_d3d.hwnd;
     if (h) PostMessageA(h, WM_APP_DISP_LAYOUT, 0, 0);
+#endif
 }
 
 void rsx_d3d12_backend_set_modal_tick(void (*tick)(void))
 {
     s_modal_tick = tick;
 }
+
+void rsx_d3d12_backend_set_core_window(void* core_window)
+{
+#ifdef PS3RECOMP_UWP
+    IUnknown* old = s_d3d.core_window;
+    s_d3d.core_window = (IUnknown*)core_window;
+    if (s_d3d.core_window) s_d3d.core_window->lpVtbl->AddRef(s_d3d.core_window);
+    if (old) old->lpVtbl->Release(old);
+#else
+    (void)core_window;
+#endif
+}
+
+#ifdef PS3RECOMP_UWP
+static volatile int s_quit_requested;
+void rsx_d3d12_backend_request_quit(void) { s_quit_requested = 1; }
+#endif
 
 /* ---------------------------------------------------------------------------
  * Settings store rows this backend applies (include/ps3emu/options.h; the
@@ -2161,6 +2233,7 @@ static void pfx_latch(void)
     }
 }
 
+#ifndef PS3RECOMP_UWP
 /* window = auto | max | WxH, or a new monitor: the window as create_window
  * would open it now. In fullscreen a monitor change covers the new monitor;
  * a size change waits for windowed mode. */
@@ -2200,6 +2273,8 @@ static void disp_apply_geometry(HWND h, int new_monitor)
     fflush(stdout);
 }
 
+#endif /* !PS3RECOMP_UWP */
+
 static void backend_opt_changed(opt_id id, const char* old_v, const char* new_v, void* user)
 {
     (void)old_v; (void)user;
@@ -2222,8 +2297,10 @@ static void backend_opt_changed(opt_id id, const char* old_v, const char* new_v,
         rsx_texpack_set_dump(atoi(new_v) != 0);
     } else if (!strcmp(k, "fullscreen") || !strcmp(k, "window") || !strcmp(k, "monitor")) {
         rsx_display_cfg_set(k, new_v);       /* rsx_display_cfg_get sees it too */
+#ifndef PS3RECOMP_UWP
         if (!strcmp(k, "fullscreen")) disp_set_fullscreen(s_d3d.hwnd, dcfg_parse_bool(new_v) == 1);
         else disp_apply_geometry(s_d3d.hwnd, !strcmp(k, "monitor"));
+#endif
     }
 }
 
@@ -2243,6 +2320,7 @@ static void vrr_changed(opt_id id, const char* old_v, const char* new_v, void* u
     const int on = new_v && atoi(new_v) == 1;
     const opt_id rid = opt_find("vrr_restore");
     double hz = 0.0;
+#ifndef PS3RECOMP_UWP
     MONITORINFOEXA mi;
     memset(&mi, 0, sizeof mi);
     mi.cbSize = sizeof mi;
@@ -2253,6 +2331,7 @@ static void vrr_changed(opt_id id, const char* old_v, const char* new_v, void* u
         if (EnumDisplaySettingsA(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
             hz = (double)dm.dmDisplayFrequency;
     }
+#endif
     rsx_vrr_set plan[5], done[5];
     int n = 0, nd = 0;
     if (on) {
@@ -2560,6 +2639,7 @@ static int init_d3d12(u32 width, u32 height)
      * chain and the DXGI stretch. Off: exactly as before. */
     /* The upscale / vrr rows (up_cfg) do the same at any factor: a window-sized
      * swap chain and the window pass with their kernel. */
+#ifndef PS3RECOMP_UWP
     if (up_cfg()) {
         RECT vrc; HWND v = s_view_hwnd ? s_view_hwnd : s_d3d.hwnd;
         if (v && GetClientRect(v, &vrc) && vrc.right > vrc.left && vrc.bottom > vrc.top) {
@@ -2568,6 +2648,11 @@ static int init_d3d12(u32 width, u32 height)
             s_rs.win = 1;
         }
     }
+#else
+    /* CoreWindow is full-screen; the guest-sized swap chain is stretched by
+     * DXGI rather than by a desktop child-window client rectangle. */
+    s_rs.win = 0;
+#endif
     sc_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     sc_desc.SampleDesc.Count = 1;
     sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
@@ -2576,6 +2661,7 @@ static int init_d3d12(u32 width, u32 height)
     sc_desc.BufferCount = s_sc_buffers;
     sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sc_desc.Scaling = DXGI_SCALING_STRETCH;   /* the zero default, spelled out: fills the view */
+#ifndef PS3RECOMP_UWP
     /* PRESENT_TEARING=1: create the swap chain tearing-capable when
      * DXGI supports it. Only the creation flag changes; with the default
      * PRESENT_SYNC=1 every present is what it was (vsync, no tearing). This
@@ -2597,6 +2683,10 @@ static int init_d3d12(u32 width, u32 height)
           }
       } }
     if (s_tearing_ok) sc_desc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+#else
+    /* CoreWindow chains never negotiate or pass tearing flags. */
+    s_tearing_ok = 0;
+#endif
     /* PRESENT_LATENCY=<1..16>: a frame-latency waitable swap chain that lets at
      * most that many presents queue ahead of the display; render_frame waits on
      * it right before each Present (frame_pace_wait). Unset: 1 while FRAME_LIMIT
@@ -2608,6 +2698,25 @@ static int init_d3d12(u32 width, u32 height)
       if (s_lat_n < 0 || s_lat_n > 16) s_lat_n = 0;
       if (s_lat_n) sc_desc.Flags |= DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT; }
 
+#ifdef PS3RECOMP_UWP
+    /* The shell captured CoreWindow on its UI thread. Create the swap chain
+     * against that IUnknown with the five-argument CoreWindow API. */
+    IDXGISwapChain1* swap_chain1 = NULL;
+    if (!s_d3d.core_window) {
+        printf("[D3D12] ERROR: CoreWindow hand-off missing (0x%08lX)\n", (unsigned long)E_POINTER);
+        factory->lpVtbl->Release(factory);
+        return -1;
+    }
+    hr = factory->lpVtbl->CreateSwapChainForCoreWindow(
+        factory, (IUnknown*)s_d3d.cmd_queue, s_d3d.core_window,
+        &sc_desc, NULL, &swap_chain1);
+    if (FAILED(hr)) {
+        printf("[D3D12] ERROR: CreateSwapChainForCoreWindow failed (0x%08lX)\n", hr);
+        factory->lpVtbl->Release(factory);
+        return -1;
+    }
+    factory->lpVtbl->Release(factory);
+#else
     /* On the view window (the aspect-fitted child, see create_window); if
      * that fails, on the top-level window as before (stretched). */
     IDXGISwapChain1* swap_chain1 = NULL;
@@ -2639,6 +2748,8 @@ static int init_d3d12(u32 width, u32 height)
     factory->lpVtbl->MakeWindowAssociation(factory, s_d3d.hwnd,
                                            DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
     factory->lpVtbl->Release(factory);
+
+#endif
 
     /* Query SwapChain3 interface */
     hr = swap_chain1->lpVtbl->QueryInterface(
@@ -13946,6 +14057,7 @@ static void rs_window_setup(u32 width, u32 height)
 /* Follow the view's size (RSX_RES_RESIZE, debounced 250 ms): ResizeBuffers
  * touches only the swap chain's buffers here (the guest backbuffers are ours),
  * at the start of a batch after a GPU wait. */
+#ifndef PS3RECOMP_UWP
 static void rs_window_track(void)
 {
     if (!s_rs.win || !s_rs.resize || !s_rs_sc_rtv) return;
@@ -13971,6 +14083,9 @@ static void rs_window_track(void)
     fprintf(stderr, "[RSCALE] swap chain resized %ux%u -> %ux%u%c", s_rs_sc_w, s_rs_sc_h, w, h, 10);
     s_rs_sc_w = w; s_rs_sc_h = h;
 }
+#else
+static void rs_window_track(void) { }
+#endif /* !PS3RECOMP_UWP */
 /* RSX_CAP (the captured frame, after the window pass): the window-sized swap
  * chain's buffer as presented, window_WxH.bmp. RSX_CAP_UPSCALE_ALL=1 also
  * writes the same frame through each kernel from the guest backbuffer (what
@@ -14051,6 +14166,7 @@ static void up_capture(const char* dir, u32 fi)
  * (variable refresh) shows 1.00 inside its range. Logged on a change of the
  * mode and once a minute. PRESENT_MODE_LOG=0 turns it off. A screen grab
  * (PrintWindow) knocks a window back to composition for a while. */
+#ifndef PS3RECOMP_UWP
 typedef LONG (APIENTRY *pm_kmt_open_fn)(D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME*);
 typedef LONG (APIENTRY *pm_kmt_stats_fn)(const D3DKMT_QUERYSTATISTICS*);
 typedef LONG (APIENTRY *pm_kmt_close_fn)(const D3DKMT_CLOSEADAPTER*);
@@ -14227,6 +14343,9 @@ static void pm_monitor(void)
         s_pmon.minute = now.QuadPart + 60 * s_pmon.freq;
     }
 }
+#else
+static void pm_monitor(void) { }
+#endif /* !PS3RECOMP_UWP */
 /* The shared legacy DSV (bound when an op has no zeta surface) must cover the
  * largest scaled target (critique C7: D3D12 rasterises inside the smallest
  * attachment). */
@@ -17125,8 +17244,12 @@ skip_dump_consider: ;
         const double f_pr0 = FTR_T0();
         /* skipped for an offscreen-only batch; tearing only with sync 0 on a
          * tearing-capable swap chain (PRESENT_TEARING) */
+#ifdef PS3RECOMP_UWP
+        s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, present_interval(s_psync), 0);
+#else
         s_d3d.swap_chain->lpVtbl->Present(s_d3d.swap_chain, present_interval(s_psync),
                                           (present_interval(s_psync) == 0 && s_tearing_ok) ? DXGI_PRESENT_ALLOW_TEARING : 0);
+#endif
         ovl_note_present();                                    /* the overlay's FPS counter clock */
         if (t_cap0 > 0.0) ft_note_present(t_cap0, t_pr0, perf_now());
         rs_frame_end();   /* RES_SCALE latch + RSX_RES_DRYRUN frame: a guest-flip boundary */
@@ -17353,10 +17476,12 @@ static void rf_handoff(u32 fi, double rf0)
                      g_rsx_title_base,
                      s_tframes * 1000.0 / (double)(tnow - s_tt0),
                      s_dbg_last_draws, s_d3d.width, s_d3d.height);
+#ifndef PS3RECOMP_UWP
             SetWindowTextA(s_d3d.hwnd, tb);
             /* View > Show FPS: the same figure in the corner of the picture
              * (also in borderless fullscreen, where the title is hidden). */
             rsx_winmenu_fps(s_tframes * 1000.0 / (double)(tnow - s_tt0));
+#endif
             /* FPS_LOG=1: the same figure in the log, once a second -- a frame
              * rate a run script can read without OCR-ing the title bar. */
             { static int fl = -1; if (fl < 0) { const char* e = getenv("FPS_LOG"); fl = (e && *e != '0') ? 1 : 0; }
@@ -21039,7 +21164,11 @@ SS_SECTION_REGISTER(k_gp_ops)
  * save-state load waits until it is over (no teardown inside DispatchMessage). */
 int rsx_d3d12_backend_in_modal(void)
 {
+#ifdef PS3RECOMP_UWP
+    return 0;
+#else
     return s_modal_depth > 0 || s_in_modal_tick;
+#endif
 }
 
 int rsx_d3d12_backend_grab_frame(int max_w, void (*cb)(const unsigned char*, int, int, int, void*), void* user)
@@ -21053,7 +21182,13 @@ int rsx_d3d12_backend_grab_frame(int max_w, void (*cb)(const unsigned char*, int
 
 int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
 {
+#ifdef PS3RECOMP_UWP
+    IUnknown* core_window = s_d3d.core_window;
+#endif
     memset(&s_d3d, 0, sizeof(s_d3d));
+#ifdef PS3RECOMP_UWP
+    s_d3d.core_window = core_window;
+#endif
     s_d3d.draws = s_draws_buf[0];   /* R1: the record buffers */
     tc_reset_all();   /* the texture cache's slots were just zeroed with s_d3d */
     s_d3d.width = width;
@@ -21082,6 +21217,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
         snprintf(g_rsx_title_base, sizeof(g_rsx_title_base), "%s",
                  title ? title : "ps3recomp");
     }
+#ifndef PS3RECOMP_UWP
     s_d3d.hwnd = create_window(width, height, title);
     if (!s_d3d.hwnd) {
         printf("[D3D12] ERROR: Window creation failed\n");
@@ -21090,6 +21226,12 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     /* Keyboard/mouse pad input: load the bindings and start the raw mouse
      * input thread (mouse motion does not wait for this thread's pump). */
     cellPad_host_window_created(s_d3d.hwnd);
+#else
+    if (!s_d3d.core_window) {
+        printf("[D3D12] ERROR: CoreWindow hand-off missing\n");
+        return -1;
+    }
+#endif
 
     /* RES_SCALE / RSX_RES_DRYRUN switches (read once, before any resource) */
     rs_cfg();
@@ -21133,6 +21275,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     (void)tph_on();   /* ST1 TEX_PLACED: the heap helper makes its first heaps now */
     psl_start();      /* ST1 PSO_PREWARM: read the pipeline list, make it on threads of its own */
     backend_opt_install();   /* settings store: live vsync / AF / brightness / window rows */
+#ifndef PS3RECOMP_UWP
     ovl_install(s_d3d.device, s_d3d.hwnd);   /* options overlay: rows, F1 / PS button; nothing created yet */
     {   /* The window menu (rsx_winmenu.h): View > Options... opens the overlay, View > Show FPS and
          * the show_fps hotkey are its FPS counter (the store's fps_counter row, display.ini show_fps
@@ -21141,6 +21284,7 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
                                               ovl_notice };
         rsx_winmenu_set_hooks(&oh);
     }
+#endif
 
     s_d3d.initialized = 1;
     s_d3d.last_fps_time = GetTickCount64();
@@ -21208,8 +21352,10 @@ void rsx_d3d12_backend_shutdown(void)
     if (s_d3d.device) s_d3d.device->lpVtbl->Release(s_d3d.device);
 
     ovl_shutdown();
+#ifndef PS3RECOMP_UWP
     if (s_d3d.hwnd) DestroyWindow(s_d3d.hwnd);   /* and the view, its child */
     s_view_hwnd = NULL;
+#endif
     s_fullscreen = 0;
 
     rsx_set_backend(NULL);
@@ -21220,6 +21366,11 @@ void rsx_d3d12_backend_shutdown(void)
 
 int rsx_d3d12_backend_pump_messages(void)
 {
+#ifdef PS3RECOMP_UWP
+    /* XboxShell's IFrameworkView::Run owns CoreWindow.Dispatcher and pumps
+     * UI events on the UI thread. The frame clock must not pump Win32 messages. */
+    return (s_quit_requested || s_d3d.window_closed) ? -1 : 0;
+#else
     MSG msg;
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) {
         if (msg.message == WM_QUIT) return -1;
@@ -21227,6 +21378,7 @@ int rsx_d3d12_backend_pump_messages(void)
         DispatchMessageA(&msg);
     }
     return s_d3d.window_closed ? -1 : 0;
+#endif
 }
 
 void rsx_d3d12_backend_present(void)
@@ -21327,6 +21479,8 @@ void rsx_d3d12_backend_present(void)
 #include <stdio.h>
 
 /* Stub for non-Windows — D3D12 is Windows-only */
+void rsx_d3d12_backend_set_core_window(void* core_window) { (void)core_window; }
+void rsx_d3d12_backend_request_quit(void) { }
 int rsx_d3d12_backend_init(u32 w, u32 h, const char* t)
 {
     (void)w; (void)h; (void)t;

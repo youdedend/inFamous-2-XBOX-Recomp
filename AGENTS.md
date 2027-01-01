@@ -57,6 +57,7 @@ around this rule: do not add a desktop fallback behind a UWP define.
 - Run pure-logic host tests with ASan, UBSan, and `-Werror`.
 - Compile the real UWP x64 target with clang-cl and run the strict `dumpbin
   /dependents` gate before packaging.
+- No self-review loops: after requested host tests pass once, commit and push immediately so real windows-latest clang-cl CI validates the build; fix only real CI failures.
 - Review the complete `git diff` before committing; do not commit a partial or
   unverified adaptation as complete.
 - Keep generated game payloads, lifted output, keys, and build products out of

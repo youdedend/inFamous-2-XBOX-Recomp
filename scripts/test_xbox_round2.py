@@ -38,8 +38,16 @@ def audit_contract() -> None:
                    "dryrun_guest.cpp",
                    "uwp_fs.c", "boot_log.c", "ppu_recomp_stub.c"):
         check(source in cmake, f"public UWP target is missing {source}")
+    executable = re.search(r"add_executable\(InFamous2Recomp\b(.*?)\)", cmake, re.S)
+    check(executable is not None, "public UWP executable source block")
+    public_cmake = executable.group(1) if executable else ""
     for source in ("ps3recomp_runtime", "generated/ppu", "src/main.cpp"):
-        check(source not in cmake, f"public dry-run target contains {source}")
+        check(source not in public_cmake, f"public dry-run target contains {source}")
+    # Video/game sources may be compiled into the separate, unlinked archive;
+    # they must not be pulled into the public executable's source list.
+    check("if2_uwp_video_and_src" in cmake, "separate UWP compile archive is missing")
+    check(not re.search(r"target_link_libraries\(InFamous2Recomp[^)]*if2_uwp_video_and_src", cmake, re.S),
+          "compile archive must not be linked into the dry-run executable")
     for source in ("cellAudio.c", "cellPad.c", "cellFs.c", "cellGame.c",
                    "cellSaveData.c", "options.c", "ppu_fs.cpp", "sys_fs.c", "ss_ui.c"):
         check(source in cmake, f"UWP adapter target is missing {source}")

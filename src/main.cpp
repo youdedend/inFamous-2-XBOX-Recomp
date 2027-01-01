@@ -67,8 +67,12 @@
  * windows.h, since timeapi.h uses UINT. No shim exists off Windows because
  * there is nothing to shim: the 15.6 ms default timer granularity this works
  * around is a Windows problem. */
+#if !defined(PS3RECOMP_UWP)
 #include <timeapi.h>
 #include <tlhelp32.h>   /* HOST_SAMPLE_ALL: thread enumeration */
+#else
+#include <memoryapi.h>   /* VirtualAllocFromApp: AppContainer VM reserve */
+#endif
 #endif
 
 /* ---------------------------------------------------------------------------
@@ -222,6 +226,7 @@ static HANDLE s_clock_thread;
  * host thread, how often its innermost exe frame was each function -- a
  * thread blocked in the OS has no exe leaf, so this ranks the BUSY threads
  * (which SPU/PPU host thread is burning the time, e.g. during a movie). */
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 static int host_unwind(HANDLE th, ULONG64* st, int max)
 {
     CONTEXT c; memset(&c, 0, sizeof c); c.ContextFlags = CONTEXT_FULL;
@@ -367,13 +372,14 @@ static DWORD WINAPI host_sampler(LPVOID)
             samples, nt, all ? " + host_threads.txt" : "");
     return 0;
 }
+#endif
 
 /* The frame clock's state, at file scope so modal_tick can run the clock too. */
 static int       s_rsx_ok;
 static unsigned  s_last_flip;
 static ULONGLONG s_next_tick;
 
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 /* Dragging the window's border or title bar (or opening its system menu)
  * runs a modal loop inside DispatchMessage, i.e. inside rsx_backend_pump()
  * below, and the loop in frame_clock stops until the mouse is released --
@@ -538,7 +544,7 @@ static DWORD WINAPI frame_clock(LPVOID)
     ULONGLONG& next_tick = s_next_tick;
     last_flip = 0;
     next_tick = GetTickCount64();
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     if (rsx_ok) rsx_d3d12_backend_set_modal_tick(modal_tick);
 #endif
     {   static const ss_host_ops ss_ops = { ss_walker_pass, cellGcm_ss_walker_info,
@@ -670,7 +676,7 @@ static void derive_vfs_root(const char* eboot)
     for (int i = 0; i < 2; i++) { char* s = strrchr(s_vfs_root, '/'); if (s) *s = 0; }
     const char* above = strrchr(s_vfs_root, '/');
     above = above ? above + 1 : s_vfs_root;
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     if (_stricmp(above, "PS3_GAME") != 0) {
         /* A title update's EBOOT (<hdd0>/game/<ID>/USRDIR/EBOOT.elf): that hdd0 is /dev_hdd0, and the
          * disc is the project's game/disc, found by climbing from the EBOOT. */
@@ -706,7 +712,7 @@ static void derive_vfs_root(const char* eboot)
 /* ---------------------------------------------------------------------------
  * Guest VM
  * -----------------------------------------------------------------------*/
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 /* Demand-paging for the flat VM: reserve the whole 4 GB guest space, which
  * costs no commit, and commit each 64 KB page on first access. Every 32-bit
  * guest offset is then valid, so a garbage guest pointer reads zero instead of
@@ -728,7 +734,10 @@ static LONG WINAPI vm_commit_veh(EXCEPTION_POINTERS* ep)
 
 static bool alloc_guest_vm(void)
 {
-#ifdef _WIN32
+#if defined(_WIN32) && defined(PS3RECOMP_UWP)
+    vm_base = (uint8_t*)VirtualAllocFromApp(nullptr, VM_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    ppu_vm_size = 0;
+#elif defined(_WIN32)
     AddVectoredExceptionHandler(1, vm_commit_veh);
     /* MEM_WRITE_WATCH: the D3D12 backend's texture cache asks the OS which
      * guest pages were written since it uploaded a texture, instead of
@@ -779,7 +788,7 @@ extern "C" void infamous2_install_overrides(void);
 #define IF2_BUILD_TEXT "inFamous 2 recomp (" IF2_EBOOT_NAME "), built " __DATE__ " " __TIME__
 #endif
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 #include <io.h>
 /* Started with no arguments (double-clicked, or a shortcut): play mode. Work from the project folder (the exe's
  * folder or its parent, whichever holds game\disc), set the defaults tools\run.ps1 sets, run the EBOOT this build
@@ -856,7 +865,7 @@ static const char* play_mode_setup(void)
 }
 #endif
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 /* The options menu, FPS counter and notices are drawn into the game's own frames (the overlay's backbuffer
  * host), not on a separate DirectComposition layer above the window. That layer failed three ways on
  * players' PCs: RivaTuner's hook made its Present remove the game's device (the picture froze, issue #10);
@@ -1069,10 +1078,14 @@ static void first_install_notice(void)
 }
 #endif
 
+#ifdef PS3RECOMP_UWP
+extern "C" int ps3_app_main(int argc, char** argv)
+#else
 int main(int argc, char** argv)
+#endif
 {
     const char* eboot_arg = argc >= 2 ? argv[1] : NULL;
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     if (!eboot_arg) eboot_arg = play_mode_setup();
     /* any other run: PLAY_ISSUES=<file> starts the issues log (harness tests of it) */
     else if (const char* pe = getenv("PLAY_ISSUES"))
@@ -1084,7 +1097,7 @@ int main(int argc, char** argv)
         return 2;
     }
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 #pragma comment(lib, "winmm.lib")
     /* 1 ms timer resolution. The default granularity is about 15.6 ms, which
      * inflates every shorter wait the title makes and throttles the whole
@@ -1195,7 +1208,9 @@ int main(int argc, char** argv)
     if2_scene_configure();          /* job 209's scene walker, natively (src/if2_scene_native.c) */
     if2_cull_configure();           /* job 207's instance culler, natively (src/if2_cull_native.c) */
     s_clock_thread = CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     if (getenv("HOST_SAMPLE")) CreateThread(NULL, 0, host_sampler, NULL, 0, NULL);
+#endif
 
     printf("\n[boot] dispatching entry OPD 0x%08X (stack top 0x%08X)\n\n",
            entry, STACK_TOP);

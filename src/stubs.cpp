@@ -65,7 +65,11 @@ extern "C" void ps3_load_prx_modules(void)
     if (!dir || !*dir) {
         if (FILE* f = fopen("generated/prx/libsre.linked.bin", "rb")) { fclose(f); dir = "generated/prx"; }
     }
+#ifdef IF2_PRX_DIR
+    /* The compile-time path is only a fallback when the environment is unset. */
     if (!dir || !*dir) dir = IF2_PRX_DIR;
+#endif
+    if (!dir || !*dir) dir = "generated/prx";
     char path[1024];
     snprintf(path, sizeof path, "%s/libsre.linked.bin", dir);
 

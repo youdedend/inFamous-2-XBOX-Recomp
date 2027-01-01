@@ -46,6 +46,35 @@ static void sc_path(const char* dir, const char* src, size_t len, const char* ta
     snprintf(path, cap, "%s\\%016llX%016llX_%s.dxbc", dir, h1, h2, target);
 }
 
+#ifdef PS3RECOMP_UWP
+/* UWP uses synchronous D3DCompile and no desktop cache files or workers. */
+static int sc_file_read(const char* path, ID3DBlob** out)
+{
+    (void)path;
+    if (out) *out = NULL;
+    return 0;
+}
+static HRESULT sc_build(const char* src, size_t len, const char* name, const char* target,
+                        const char* path, ID3DBlob** out, ID3DBlob** err)
+{
+    (void)path;
+    return D3DCompile(src, len, name, NULL, NULL, "main", target, 0, 0, out, err);
+}
+static struct {
+    int on;
+    int threads;
+    volatile int n_lo, n_hi;
+    volatile LONG built, failed, taken, waited, kicked;
+} s_scp = { -1 };
+static int sc_pool_start(int n) { (void)n; return 0; }
+static int sc_submit(const char* src, size_t len, const char* name, const char* target,
+                     const char* path, int hi)
+{
+    (void)src; (void)len; (void)name; (void)target; (void)path; (void)hi;
+    return 0;
+}
+static int sc_job_wait(const char* path) { (void)path; return 0; }
+#else
 /* A cache file that is a DXBC blob of its recorded size, or nothing. */
 static int sc_file_read(const char* path, ID3DBlob** out)
 {
@@ -237,6 +266,8 @@ static int sc_job_wait(const char* path)
     InterlockedIncrement(&s_scp.waited);
     return 1;
 }
+
+#endif /* !PS3RECOMP_UWP */
 
 /* ST1 (PSO_PREWARM, rsx_pso_list.h): DXBC blobs held in memory by their cache
  * file's name. The pipeline prewarm reads the shaders of the pipelines it

@@ -21,6 +21,21 @@ if (-not $RuntimeDllDir) {
 }
 if (-not (Test-Path $RuntimeDllDir)) { throw "Runtime DLL directory not found: $RuntimeDllDir" }
 $required = @('vcruntime140_app.dll', 'vcruntime140_1_app.dll', 'msvcp140_app.dll')
+# D3DCompile imports D3DCOMPILER_47.dll. Prefer the Windows SDK's x64
+# redistributable; the runtime directory is a CI-provided fallback only.
+$d3dCompilerDll = $null
+foreach ($sdkRoot in @($env:WindowsSdkDir, 'C:\Program Files (x86)\Windows Kits\10')) {
+    if (-not $sdkRoot) { continue }
+    $candidate = Join-Path $sdkRoot 'Redist\D3D\x64\d3dcompiler_47.dll'
+    if (Test-Path $candidate) { $d3dCompilerDll = $candidate; break }
+}
+if (-not $d3dCompilerDll) {
+    $candidate = Join-Path $RuntimeDllDir 'd3dcompiler_47.dll'
+    if (Test-Path $candidate) { $d3dCompilerDll = $candidate }
+}
+if (-not $d3dCompilerDll) {
+    throw 'Windows SDK Redist\D3D\x64\d3dcompiler_47.dll was not found'
+}
 foreach ($name in $required) {
     if (-not (Test-Path (Join-Path $RuntimeDllDir $name))) {
         throw "Required Store CRT runtime is missing: $(Join-Path $RuntimeDllDir $name)"

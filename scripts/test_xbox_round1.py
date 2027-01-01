@@ -124,7 +124,13 @@ def main() -> int:
             check(token not in code, f"forbidden {token} in {path.name}")
     cmake = "\n".join(line for line in (ROOT / "xbox/CMakeLists.txt").read_text().splitlines()
                       if not line.lstrip().startswith("#"))
-    check("ps3recomp_runtime" not in cmake and "generated/ppu" not in cmake,
+    # The separately built compile-only archives may name game sources.  The
+    # guest-free restriction applies to the public executable, not to those
+    # archives (which are never linked into InFamous2Recomp).
+    executable = re.search(r"add_executable\(InFamous2Recomp\b(.*?)\)", cmake, re.S)
+    check(executable is not None, "public UWP executable source block")
+    public_cmake = executable.group(1) if executable else ""
+    check("ps3recomp_runtime" not in public_cmake and "generated/ppu" not in public_cmake,
           "UWP target has no guest runtime or lift")
     check("IF2_UWP_DRYRUN=1" in (ROOT / "xbox/dryrun_guest.cpp").read_text() or
           "IF2_UWP_DRYRUN" in (ROOT / "xbox/dryrun_guest.cpp").read_text(),

@@ -123,6 +123,12 @@ jobs:
             Copy-Item -LiteralPath $found[$name] -Destination (Join-Path $runtime $name)
             Write-Host "Bundled $name from $($found[$name])"
           }
+          # D3DCompile's runtime dependency comes from the Windows SDK x64
+          # redistributable, not from a desktop machine-wide installation.
+          $d3dCompiler = Join-Path $sdkRoot 'Redist\D3D\x64\d3dcompiler_47.dll'
+          if (-not (Test-Path $d3dCompiler)) { throw "SDK D3D compiler runtime missing: $d3dCompiler" }
+          Copy-Item -LiteralPath $d3dCompiler -Destination (Join-Path $runtime 'd3dcompiler_47.dll')
+          Write-Host "Bundled d3dcompiler_47.dll from $d3dCompiler"
           "SDK_VERSION=$($sdk.Name)" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "IF2_VC_STORE_LIBDIR=$storeLib" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "RUNTIME_DLL_DIR=$runtime" | Out-File $env:GITHUB_ENV -Append -Encoding utf8

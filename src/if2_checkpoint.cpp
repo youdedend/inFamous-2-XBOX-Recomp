@@ -364,6 +364,7 @@ bool write_bmp(const std::string& path, int w, int h, const void* bits, UINT str
     fclose(f);
     return true;
 }
+#ifndef PS3RECOMP_UWP
 HWND game_view()
 {
     HWND top = nullptr;
@@ -433,6 +434,18 @@ void screenshot_async(const std::string& path)
     if (HANDLE h = CreateThread(nullptr, 0, shot_thread, job, 0, nullptr)) CloseHandle(h);
     else delete job;
 }
+#else
+/* CoreWindow presentation has no desktop screen DC to capture. */
+std::string screenshot(const std::string& path, int maxw)
+{
+    (void)path; (void)maxw;
+    return "";
+}
+void screenshot_async(const std::string& path)
+{
+    CKLOG("screenshot unavailable on CoreWindow: %s", path.c_str());
+}
+#endif
 
 /* ---------------------------------------------------------------- config */
 
