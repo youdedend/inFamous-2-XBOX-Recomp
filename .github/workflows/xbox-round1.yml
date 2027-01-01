@@ -227,6 +227,11 @@ jobs:
             Get-Content -LiteralPath $log | ForEach-Object { Write-Host $_ }
             throw "Desktop import audit failed (exit $importAuditExit)"
           }
+          $dependencyText = (Get-Content -LiteralPath $log |
+            Where-Object { $_ -match '^\s*[A-Za-z0-9][A-Za-z0-9_.+-]*\.dll\s*$' } |
+            ForEach-Object { $_.Trim() }) -join ', '
+          $dependencyText = $dependencyText.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+          Write-Host ("::notice title=InFamous2Recomp dependencies::" + $dependencyText)
 
       - name: Package unsigned MSIX
         shell: pwsh
