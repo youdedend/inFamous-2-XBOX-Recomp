@@ -1,9 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
 
 # This file can be consumed by the root IF2_UWP_DRYRUN option or configured
-# directly.  The public target combines the shell and an empty ABI table with
-# the explicitly selected UWP adapter library.  It does not add the full
-# ps3recomp_runtime, generated/ppu, or src/ game sources.
+# directly.  The public executable remains the guest-free shell and an empty
+# ABI table.  The explicitly selected UWP adapter archive is built separately
+# for compile coverage; it is not linked into that executable.  No full
+# ps3recomp_runtime, generated/ppu, or src/ game sources are added.
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     project(if2_uwp_dryrun VERSION 0.1.0 LANGUAGES C CXX)
 endif()
@@ -106,10 +107,9 @@ add_custom_command(
 add_custom_target(if2_cppwinrt_headers
     DEPENDS "${_if2_cppwinrt_out}/winrt/Windows.ApplicationModel.Core.h")
 
-# The explicitly selected UWP adapter translation units.  Keep this list
-# separate from the dry-run shell and its empty PPU table: these sources are
-# compiled with the AppContainer configuration, while no full runtime or lift
-# is introduced into the public target.
+# The explicitly selected UWP adapter translation units.  This static archive
+# is a compile-only AppContainer target: it is not linked into the dry-run
+# executable, so no full runtime or lift is introduced into the public target.
 set(_if2_ps3recomp "${CMAKE_CURRENT_SOURCE_DIR}/../ps3recomp")
 add_library(if2_uwp_adapters STATIC
     "${_if2_ps3recomp}/libs/audio/cellAudio.c"
@@ -139,7 +139,7 @@ target_compile_definitions(if2_uwp_adapters PRIVATE
     PS3RECOMP_UWP UNICODE _UNICODE
     _CRT_SECURE_NO_WARNINGS _CRT_SECURE_NO_DEPRECATE)
 target_compile_options(if2_uwp_adapters PRIVATE
-    /W4 /EHsc /permissive- /arch:AVX2 /Gy /clang:-ffp-contract=off)
+    /W4 /EHsc /permissive- /arch:AVX2 /clang:-ffp-contract=off)
 target_link_libraries(if2_uwp_adapters PRIVATE WindowsApp xaudio2.lib)
 
 # Public dry-run source set.  ppu_recomp_stub.c supplies only an empty function
@@ -149,6 +149,7 @@ add_executable(InFamous2Recomp WIN32
     if2_graphics.cpp
     if2_gamepad_bridge.cpp
     pad_uwp.c
+    if2_dryrun_audio_stub.c
     dryrun_guest.cpp
     ui/ui_d3d12.cpp
     uwp_fs.c
@@ -169,9 +170,8 @@ target_compile_options(InFamous2Recomp PRIVATE
     /W4 /EHsc /permissive- /arch:AVX2 /clang:-ffp-contract=off)
 target_link_directories(InFamous2Recomp BEFORE PRIVATE "${IF2_VC_STORE_LIBDIR}")
 target_link_libraries(InFamous2Recomp PRIVATE
-    if2_uwp_adapters
     WindowsApp OneCore d3d12 dxgi d3d11 d2d1 dwrite windowscodecs)
-target_link_options(InFamous2Recomp PRIVATE "/NODEFAULTLIB:kernel32.lib" "/OPT:REF")
+target_link_options(InFamous2Recomp PRIVATE "/NODEFAULTLIB:kernel32.lib")
 set_target_properties(InFamous2Recomp PROPERTIES
     OUTPUT_NAME "InFamous2Recomp"
     WIN32_EXECUTABLE TRUE)

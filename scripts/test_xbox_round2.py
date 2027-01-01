@@ -34,7 +34,8 @@ def audit_contract() -> None:
     # executable CMake language (including its quoted add_executable lines).
     cmake = "\n".join(line.split("#", 1)[0] for line in cmake.splitlines())
     for source in ("XboxShell.cpp", "if2_graphics.cpp", "if2_gamepad_bridge.cpp",
-                   "pad_uwp.c", "if2_uwp_adapters", "dryrun_guest.cpp",
+                   "pad_uwp.c", "if2_dryrun_audio_stub.c", "if2_uwp_adapters",
+                   "dryrun_guest.cpp",
                    "uwp_fs.c", "boot_log.c", "ppu_recomp_stub.c"):
         check(source in cmake, f"public UWP target is missing {source}")
     for source in ("ps3recomp_runtime", "generated/ppu", "src/main.cpp"):
