@@ -83,6 +83,10 @@ static void ApplyIf2Settings(std::map<std::string, std::string> const& settings)
 
     const std::string skipMovies = get("IF2_SKIP_MOVIES");
     if (skipMovies == "0" || skipMovies == "1") _putenv_s("IF2_SKIP_MOVIES", skipMovies.c_str());
+
+    const std::string hud = get("IF2_HUD");
+    if (hud == "0") _putenv_s("UWP_SHOW_FPS", "0");
+    else if (hud == "1" || hud == "2") _putenv_s("UWP_SHOW_FPS", "1");
 }
 
 int if2_guest_launch(If2GuestLaunchConfig const& cfg, std::string& error_out) {

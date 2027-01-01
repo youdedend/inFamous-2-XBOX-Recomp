@@ -228,9 +228,7 @@ static int sc_async_on(void)
     const char* e = getenv("SHADER_ASYNC");
     if ((e && *e == '0') || !sc_dir()) return 0;
 #ifdef PS3RECOMP_UWP
-    SYSTEM_INFO si_sc;
-    GetNativeSystemInfo(&si_sc);
-    int n = (int)(si_sc.dwNumberOfProcessors ? si_sc.dwNumberOfProcessors : 4) / 4;
+    int n = 4;
 #else
     int n = (int)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) / 4;
 #endif
@@ -1405,11 +1403,13 @@ static int rsx_capfile_armed(void) { return 0; }
 #include "ovl.h"               /* the in-game options overlay (F1 / PS button) */
 #include "rsx_winmenu.h"   /* the menu bar (File / Save / Load / View), window hotkeys, notices */
 #else
-/* CoreWindow has no desktop overlay, window menu, or Win32 pad hook. */
-#define ovl_backbuffer_wanted() (0)
-#define ovl_backbuffer_pass(...) ((void)0)
-#define ovl_note_present() ((void)0)
-#define ovl_shutdown() ((void)0)
+/* CoreWindow has no desktop overlay, window menu, or Win32 pad hook;
+ * provide a self-contained D3D12 backbuffer FPS HUD instead. */
+#include "rsx_uwp_fps_hud.h"
+#define ovl_backbuffer_wanted() (uwp_hud_enabled())
+#define ovl_backbuffer_pass(cl, rtv, w, h) uwp_hud_draw(s_d3d.device, (cl), (rtv), (w), (h))
+#define ovl_note_present() uwp_hud_note_present()
+#define ovl_shutdown() uwp_hud_shutdown()
 #define rsx_winmenu_fps(...) ((void)0)
 #endif
 
@@ -19771,7 +19771,11 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
     /* Log the first 20 calls in detail, then every 1000th to show liveness
      * without flooding. */
     static u64 s_total = 0;
+#ifdef PS3RECOMP_UWP
+    if (s_total < 20) {
+#else
     if (s_total < 20 || (s_total % 1000) == 0) {
+#endif
         printf("[D3D12] draw_arrays #%llu prim=%u first=%u count=%u\n",
                (unsigned long long)s_total, primitive, first, count);
     }
