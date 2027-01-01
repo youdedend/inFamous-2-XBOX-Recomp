@@ -64,9 +64,14 @@ int if2_guest_launch(If2GuestLaunchConfig const& cfg, std::string& error_out) {
         }
     }
 
-    if2_boot_log_c("full_lift_guest: handing CoreWindow (%ux%u) to ps3_app_main (eboot=%s)",
-                   cfg.width, cfg.height,
-                   cfg.eboot_path.empty() ? "(default)" : cfg.eboot_path.c_str());
+    {
+        char msg[512];
+        std::snprintf(msg, sizeof(msg),
+                      "full_lift_guest: handing CoreWindow (%ux%u) to ps3_app_main (eboot=%s)",
+                      cfg.width, cfg.height,
+                      cfg.eboot_path.empty() ? "(default)" : cfg.eboot_path.c_str());
+        if2_boot_log_write(msg);
+    }
 
     const std::string ebootCopy = cfg.eboot_path;
     try {
@@ -78,7 +83,9 @@ int if2_guest_launch(If2GuestLaunchConfig const& cfg, std::string& error_out) {
             if (!arg1.empty()) argv.push_back(arg1.data());
             argv.push_back(nullptr);
             const int rc = ps3_app_main((int)argv.size() - 1, argv.data());
-            if2_boot_log_c("full_lift_guest: ps3_app_main exited with code %d", rc);
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "full_lift_guest: ps3_app_main exited with code %d", rc);
+            if2_boot_log_write(msg);
         });
         // One-way handoff: the guest owns CoreWindow until the user closes the
         // app via Xbox Guide.
