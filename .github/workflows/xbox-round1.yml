@@ -307,7 +307,7 @@ jobs:
         shell: pwsh
         run: |
           if ($env:EFFECTIVE_RECOMP_MODE -eq 'full') {
-            foreach ($tmpDir in @('game', 'build-recomp-inputs', 'analysis/pm')) {
+            foreach ($tmpDir in @('game', 'build-recomp-inputs', 'analysis/pm', 'analysis/jobmods', 'analysis/spu_images')) {
               if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
             }
           }
@@ -323,6 +323,16 @@ jobs:
             ForEach-Object { $_.Trim() }) -join ', '
           $dependencyText = $dependencyText.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
           Write-Host ("::notice title=InFamous2Recomp dependencies::" + $dependencyText)
+          $fullDllsCheck = @(Get-Content -LiteralPath $log |
+            Where-Object { $_ -match '^\s*[A-Za-z0-9][A-Za-z0-9_.+-]*\.dll\s*$' } |
+            ForEach-Object { $_.Trim().ToLowerInvariant() })
+          foreach ($badDll in @('user32.dll', 'kernel32.dll')) {
+            if ($fullDllsCheck -contains $badDll) {
+              $badImps = (& dumpbin.exe "/imports:$badDll" $exe.FullName | Select-Object -First 80) -join "`n"
+              $badImps = $badImps.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Host ("::error title=$badDll imports::" + $badImps)
+            }
+          }
           $auditOut = & python scripts/xbox_preflight_audit.py --root . --dumpbin $log 2>&1
           $importAuditExit = $LASTEXITCODE
           $auditOut | ForEach-Object { Write-Host $_ }
