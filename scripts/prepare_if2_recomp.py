@@ -154,16 +154,28 @@ def install_lift_requirements(root: Path) -> None:
         )
 
 
+def _find_bash() -> str:
+    if os.name == "nt":
+        for candidate in (
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files\Git\usr\bin\bash.exe",
+        ):
+            if os.path.isfile(candidate):
+                return candidate
+    return "bash"
+
+
 def run_lift_pipeline(root: Path, libsre_path: Path) -> None:
     env = dict(os.environ)
     env["PS3RECOMP"] = "ps3recomp"
+    bash = _find_bash()
     libsre_rel = str(libsre_path.relative_to(root)).replace("\\", "/")
     steps = [
-        ["bash", "tools/analyze.sh"],
-        ["bash", "tools/relift.sh"],
-        ["bash", "tools/lift_libsre.sh", libsre_rel],
+        [bash, "tools/analyze.sh"],
+        [bash, "tools/relift.sh"],
+        [bash, "tools/lift_libsre.sh", libsre_rel],
         [sys.executable, "tools/extract_policy_modules.py"],
-        ["bash", "tools/lift_jobs.sh"],
+        [bash, "tools/lift_jobs.sh"],
     ]
     for cmd in steps:
         print(f"[prepare] running: {' '.join(cmd)}")

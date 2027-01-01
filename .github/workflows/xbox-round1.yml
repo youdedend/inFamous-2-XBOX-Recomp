@@ -68,8 +68,16 @@ jobs:
           GH_TOKEN: ${{ secrets.RECOMP_GH_TOKEN || github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
-          python scripts/prepare_if2_recomp.py --root . --mode $env:RECOMP_MODE --source $env:RECOMP_SOURCE
-          if ($LASTEXITCODE -ne 0) { throw "prepare_if2_recomp.py failed (exit $LASTEXITCODE)" }
+          $prepLog = Join-Path $env:RUNNER_TEMP 'prepare-recomp.log'
+          & python scripts/prepare_if2_recomp.py --root . --mode $env:RECOMP_MODE --source $env:RECOMP_SOURCE *> $prepLog
+          $prepExit = $LASTEXITCODE
+          Get-Content -LiteralPath $prepLog | ForEach-Object { Write-Host $_ }
+          if ($prepExit -ne 0) {
+            $tail = (Get-Content -LiteralPath $prepLog | Select-Object -Last 60) -join "`n"
+            $tail = $tail.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Host ("::error title=prepare_if2_recomp failure::" + $tail)
+            throw "prepare_if2_recomp.py failed (exit $prepExit)"
+          }
           $modeLine = Get-Content $env:GITHUB_ENV | Where-Object { $_ -like 'EFFECTIVE_RECOMP_MODE=*' } | Select-Object -Last 1
           $mode = if ($modeLine) { $modeLine.Split('=', 2)[1].Trim() } else { 'dryrun' }
           "recomp_mode=$mode" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
