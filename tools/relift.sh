@@ -28,7 +28,13 @@ if [ -z "${PYTHON:-}" ]; then
     if python3 -c "" >/dev/null 2>&1; then PYTHON=python3; else PYTHON=python; fi
 fi
 PY="$PYTHON"
-SDK="${PS3RECOMP:-external/ps3recomp}"
+if [ -n "${PS3RECOMP:-}" ]; then
+    SDK="$PS3RECOMP"
+elif [ -f "ps3recomp/CMakeLists.txt" ]; then
+    SDK="ps3recomp"
+else
+    SDK="external/ps3recomp"
+fi
 JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
 [ -f analysis/EBOOT.functions.json ] || { echo "run tools/analyze.sh first"; exit 1; }

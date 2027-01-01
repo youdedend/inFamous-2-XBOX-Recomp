@@ -111,6 +111,9 @@ add_custom_target(if2_cppwinrt_headers
 # is a compile-only AppContainer target: it is not linked into the dry-run
 # executable, so no full runtime or lift is introduced into the public target.
 set(_if2_ps3recomp "${CMAKE_CURRENT_SOURCE_DIR}/../ps3recomp")
+if(PS3RECOMP_UWP)
+    add_subdirectory("${_if2_ps3recomp}" "${CMAKE_CURRENT_BINARY_DIR}/ps3recomp")
+endif()
 add_library(if2_uwp_adapters STATIC
     "${_if2_ps3recomp}/libs/audio/cellAudio.c"
     "${_if2_ps3recomp}/libs/input/cellPad.c"

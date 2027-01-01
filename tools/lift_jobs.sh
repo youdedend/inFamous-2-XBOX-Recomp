@@ -12,7 +12,13 @@ if [ -z "${PYTHON:-}" ]; then
     if python3 -c "" >/dev/null 2>&1; then PYTHON=python3; else PYTHON=python; fi
 fi
 PY="$PYTHON"
-SDK="${PS3RECOMP:-external/ps3recomp}"
+if [ -n "${PS3RECOMP:-}" ]; then
+    SDK="$PS3RECOMP"
+elif [ -f "ps3recomp/CMakeLists.txt" ]; then
+    SDK="ps3recomp"
+else
+    SDK="external/ps3recomp"
+fi
 
 "$PY" tools/extract_eboot_jobs.py analysis/inputs.json --out analysis/jobmods
 rm -rf generated/spu_jobs
@@ -28,9 +34,9 @@ SPU_LIFT_RCACHE="${SPU_LIFT_RCACHE:-1}" \
 "$PY" "$SDK/tools/lift_jobmods.py" --jobmods analysis/jobmods --out generated/spu_jobs \
     --register generated/spu_jobs/jobmods_register.c --symbol-prefix infamous2
 # lifted sources include "../../runtime/spu/x.h"; make them bare like the rest
-"$PY" - <<'PYEOF'
-import glob, sys
-sys.path.insert(0, "external/ps3recomp/tools")
+"$PY" - "$SDK" <<'PYEOF'
+import glob, os, sys
+sys.path.insert(0, os.path.join(sys.argv[1], "tools"))
 from build_spu_workloads import debase_includes
 for p in glob.glob("generated/spu_jobs/*/spu_recomp.[ch]"):
     debase_includes(p)

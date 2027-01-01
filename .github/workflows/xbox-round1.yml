@@ -180,6 +180,7 @@ jobs:
         run: |
           cmake -S . -B build-uwp -G Ninja `
             -DIF2_UWP_DRYRUN=ON `
+            -DPS3RECOMP_UWP=ON `
             -DCMAKE_SYSTEM_NAME=WindowsStore `
             -DCMAKE_SYSTEM_VERSION=$env:SDK_VERSION `
             "-DIF2_WINDOWS_SDK_ROOT=$sdkRoot" `

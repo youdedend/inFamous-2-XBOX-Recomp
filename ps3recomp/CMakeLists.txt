@@ -20,6 +20,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Options
 # ---------------------------------------------------------------------------
 option(PS3RECOMP_BUILD_TESTS "Build unit tests" OFF)
+option(PS3RECOMP_UWP "Build ps3recomp_runtime for Xbox UWP AppContainer" OFF)
 
 # Host ISA the lifted SPU code is compiled for. spu_helpers.h executes every SPU
 # instruction on the host; at x86-64-v3 (AVX2 + FMA3 + BMI2: every x86-64 CPU
@@ -94,8 +95,12 @@ endif()
 list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/rsx_shader_msl.cpp")
 # The options overlay's DirectComposition attachment is C++ (dcomp.h has no C
 # binding); dcomp.dll is loaded at run time, nothing is linked.
-if(WIN32)
+if(WIN32 AND NOT PS3RECOMP_UWP)
     list(APPEND HLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/libs/video/ovl_dcomp.cpp")
+endif()
+if(PS3RECOMP_UWP)
+    list(FILTER HLE_SOURCES EXCLUDE REGEX
+        "/libs/video/(ovl|ovl_menu|rsx_winmenu)\\.c$|/libs/input/(pad_hid_generic|pad_hid_sony|pad_hid_switch|pad_host_win)\\.c$")
 endif()
 # cellAtrac decodes with FFmpeg's ATRAC3plus decoder as extracted by PPSSPP
 # (LGPL-2.1, kept separate in third_party/at3_standalone -- see its README).
@@ -152,7 +157,20 @@ target_include_directories(ps3recomp_runtime PRIVATE
 )
 
 # Platform-specific link libraries
-if(WIN32)
+if(PS3RECOMP_UWP)
+    target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_UWP)
+    target_include_directories(ps3recomp_runtime PRIVATE
+        "${CMAKE_SOURCE_DIR}/xbox/uwp_include"
+        "${CMAKE_SOURCE_DIR}/xbox"
+    )
+    target_link_libraries(ps3recomp_runtime PRIVATE
+        WindowsApp
+        d3d12
+        dxgi
+        d3dcompiler
+        xaudio2
+    )
+elseif(WIN32)
     target_link_libraries(ps3recomp_runtime PRIVATE
         ws2_32      # Winsock for network modules
         xinput      # XInput for gamepad
