@@ -177,7 +177,9 @@ struct BootLog {
         handle_ = CreateFile2FromAppW(path_.c_str(), FILE_APPEND_DATA | FILE_GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_ALWAYS, nullptr);
         if (handle_ != INVALID_HANDLE_VALUE) {
-            WriteLocked("=== inFAMOUS 2 Xbox dry-run session ===\r\n");
+            WriteLocked(if2_guest_is_full_lift()
+                ? "=== inFAMOUS 2 Xbox full-lift session ===\r\n"
+                : "=== inFAMOUS 2 Xbox dry-run session ===\r\n");
             for (auto const& line : pending_) WriteLocked(line + "\r\n");
             pending_.clear();
         }
@@ -516,9 +518,16 @@ private:
                     const uint64_t limit = winrt::Windows::System::MemoryManager::AppMemoryUsageLimit();
                     m_memoryUsageMiB.store((uint32_t)(usage >> 20));
                     m_memoryLimitMiB.store(limit >> 20);
-                    if ((m_samples++ % 10) == 0)
-                        Log("Telemetry: commit=%u MiB limit=%llu MiB; no guest runtime linked",
-                            m_memoryUsageMiB.load(), (unsigned long long)(limit >> 20));
+                    if ((m_samples++ % 10) == 0) {
+                        if (if2_guest_is_full_lift()) {
+                            Log("Telemetry: commit=%u MiB limit=%llu MiB; full-lift (%llu lifted functions)",
+                                m_memoryUsageMiB.load(), (unsigned long long)(limit >> 20),
+                                (unsigned long long)if2_guest_lifted_count());
+                        } else {
+                            Log("Telemetry: commit=%u MiB limit=%llu MiB; no guest runtime linked",
+                                m_memoryUsageMiB.load(), (unsigned long long)(limit >> 20));
+                        }
+                    }
                 } catch (winrt::hresult_error const& e) {
                     Log("Telemetry: memory query failed 0x%08X", (unsigned)e.code().value);
                     break;
@@ -855,8 +864,13 @@ private:
             return false;
         }
 
-        const std::string hdd0 = Join(storage, "hdd0");
-        const std::string hdd1 = Join(storage, "hdd1");
+        const std::string writableRoot = !m_localRoot.empty()
+            ? xbox::ui::NormalizeFolderPath(Narrow(m_localRoot))
+            : storage;
+        const std::string hdd0 = Join(writableRoot, "hdd0");
+        const std::string hdd1 = Join(writableRoot, "hdd1");
+        CreateDirectoryFromAppW(Widen(hdd0).c_str(), nullptr);
+        CreateDirectoryFromAppW(Widen(hdd1).c_str(), nullptr);
         const std::string iso = scan.isoPath;
         struct Publication { const char* name; const char* value; };
         const Publication values[] = {
@@ -940,10 +954,13 @@ private:
         cfg.disc_root = xbox::ui::NormalizeFolderPath(scan.discRoot);
         cfg.storage_root = xbox::ui::NormalizeFolderPath(
             scan.storageRoot.empty() ? scan.discRoot : scan.storageRoot);
-        cfg.hdd0_root = Join(cfg.storage_root, "hdd0");
-        cfg.hdd1_root = Join(cfg.storage_root, "hdd1");
-        cfg.iso_path = scan.isoPath;
         cfg.local_state_root = Narrow(m_localRoot);
+        const std::string writableRoot = !cfg.local_state_root.empty()
+            ? xbox::ui::NormalizeFolderPath(cfg.local_state_root)
+            : cfg.storage_root;
+        cfg.hdd0_root = Join(writableRoot, "hdd0");
+        cfg.hdd1_root = Join(writableRoot, "hdd1");
+        cfg.iso_path = scan.isoPath;
         try {
             cfg.installed_location = Narrow(
                 winrt::Windows::ApplicationModel::Package::Current().InstalledLocation().Path().c_str());
