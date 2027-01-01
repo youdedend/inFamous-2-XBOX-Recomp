@@ -1412,7 +1412,8 @@ extern "C" int if2_checkpoint_install(void)
      * (splash_<region>.bik, 352 frames = 11.7 s of logos) plays before the
      * world load starts, so skipping it moves READY 11.5 s earlier (New Marais
      * 46.2 -> 34.7 s, run-20261021-222114); the world loads and plays the same. */
-    if (g_boot != BOOT_OFF || env_on("IF2_SKIP_MOVIES")) {
+    { const char* if2_sm = env("IF2_SKIP_MOVIES");
+    if (g_boot != BOOT_OFF || (if2_sm && strcmp(if2_sm, "0") != 0)) {
         const char* sm = env("CHECKPOINT_SKIP_MOVIES");
         std::string add;
         if (!sm || !_stricmp(sm, "fmv") || !_stricmp(sm, "1") || !_stricmp(sm, "all")) add = "movies/cutscene/v_";
@@ -1422,7 +1423,7 @@ extern "C" int if2_checkpoint_install(void)
             _putenv_s("MOVIE_SKIP", ms.c_str());
             CKLOG("MOVIE_SKIP=%s", ms.c_str());
         }
-    }
+    } }
 
     /* game signals */
     if ((g_boot != BOOT_OFF || sl || issues) && load_signal_names()) {
