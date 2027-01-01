@@ -357,6 +357,20 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
 #endif
 }
 
+extern int cellPad_host_skip_requested(void);
+
+static int sys_fs_path_is_bik(const char* p)
+{
+    if (!p) return 0;
+    size_t n = strlen(p);
+    if (n < 4) return 0;
+    const char* ext = p + (n - 4);
+    return (ext[0] == '.' &&
+            (ext[1] == 'b' || ext[1] == 'B') &&
+            (ext[2] == 'i' || ext[2] == 'I') &&
+            (ext[3] == 'k' || ext[3] == 'K'));
+}
+
 /* ---------------------------------------------------------------------------
  * sys_fs_open
  *
@@ -526,9 +540,11 @@ int64_t sys_fs_open(ppu_context* ctx)
     fprintf(stderr, "[sys_fs] open OK: %s\n", host_path);
 
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
-    f->active = 1;
-    f->fp     = fp;
-    f->flags  = flags;
+    f->active   = 1;
+    f->fp       = fp;
+    f->flags    = flags;
+    f->is_bik   = sys_fs_path_is_bik(host_path);
+    f->bik_skip = 0;
     strncpy(f->path, host_path, sizeof(f->path) - 1);
     f->path[sizeof(f->path) - 1] = '\0';
     strncpy(s_fd_gpath[slot], ps3_path, FSFD_PATH_MAX - 1);   /* zero-filled: no tail of an older path */
@@ -564,6 +580,22 @@ int64_t sys_fs_read(ppu_context* ctx)
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
     if (!f->active || !f->fp)
         return (int64_t)(int32_t)CELL_EBADF;
+
+    /* Instant cutscene / Bink skip: when a .bik fd is active and port 0
+     * requests a skip (L1+R1+START or hold START >= 500ms), return 0 bytes
+     * (clean EOF) so Bink terminates playback and exits its threads cleanly. */
+    if (f->is_bik) {
+        if (!f->bik_skip && cellPad_host_skip_requested()) {
+            f->bik_skip = 1;
+            fprintf(stderr, "[sys_fs] Bink skip triggered on fd=%d (%s) -> returning EOF\n",
+                    fd, f->path);
+        }
+        if (f->bik_skip) {
+            if (nread_addr != 0)
+                write_be64(nread_addr, 0);
+            return CELL_OK;
+        }
+    }
 
     void* buf = vm_to_host(buf_addr);
     const int64_t pos_before = if2_host_tell64(f->fp);

@@ -317,11 +317,9 @@ static void dec_unlock(void)
 #define FRAME_COUNT         3   /* swap-chain buffers at most (s_sc_buffers) */
 #define MAX_VERTICES    393216  /* per-frame vertex buffer (dbgfont submits
                                  * ~7.5k verts/frame; leave generous headroom) */
-#define MAX_DRAWS         2048  /* per-frame draw records. Sized from the
-                                 * measured worst case (~1841, FRAME_BUDGET);
-                                 * the per-draw constant buffer is
-                                 * VP_CB_STRIDE * MAX_DRAWS * 2 bytes, so 16384
-                                 * asked for a 264 MB upload allocation. */
+#define MAX_DRAWS         4096  /* per-frame draw records. Raised from 2048 to
+                                 * avoid mid-frame [SPLIT] (draws-full) in
+                                 * open-world gameplay; vp_cb is ~69 MB. */
 /* Per-draw VP constant-buffer slot: vp_c[512] + posscale + posoffset
  * (514 vec4 = 8224 B) rounded up to D3D12's 256-byte CBV alignment.
  * Constants are snapshotted at RECORD time -- wave's passes each set their
@@ -590,6 +588,7 @@ typedef struct {
     int mapped;         /* key fields valid: the slot is in the key map */
     int hnext;          /* key-map chain: slot index + 1, 0 = end */
     u32 use_batch;      /* batch it was last bound in; == s_tc.batch: bound in this one */
+    u64 use_frame;      /* frame it was last validated in (for !s_tc.ww UWP fast path) */
     u32 vround;         /* write-tracking round its bytes were last read or verified */
     u64 hash;           /* full content hash of [off, off+span) (write-watch mode) */
     u32 span;           /* guest bytes the upload reads, from off (all faces) */
@@ -7631,7 +7630,7 @@ static u32 rsx_remap_to_d3d(u32 c1, u32 basef)
 static u32 tex_csum(const u8* base, u32 nbytes)
 {
     u32 h = 2166136261u;
-    u32 step = nbytes > 4096u ? nbytes / 1024u : 4u;
+    u32 step = nbytes > 4096u ? nbytes / 256u : 4u;
     for (u32 i = 0; i + 3 < nbytes; i += step) {
         u32 w32; memcpy(&w32, base + i, sizeof w32);
         h ^= w32; h *= 16777619u;
@@ -9216,14 +9215,22 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
                   }
               }
           } else {
-              /* the bytes the upload sampled: every uploaded level and face
-               * (c->span), or level 0 of face 0 with TEX_MIPS=0 */
-              u32 nb;
-              if (mc->on) nb = c->span;
-              else { rsx_tex_layout tl0; rsx_texture_layout(fmt, w, h, &tl0); nb = tc_level0_bytes(&tl0, w, h); }
-              pre_csum = tex_csum(vm_base + c->off, nb); have_csum = 1;
-              s_tc.st_csum++;
-              ok = (pre_csum == c->csum);
+              /* Without MEM_WRITE_WATCH (e.g. UWP), validate at most once per
+               * frame so mid-frame batch splits do not re-hash every texture. */
+              if (c->use_frame == s_d3d.frame_count) {
+                  ok = 1;
+                  s_tc.st_clean++;
+              } else {
+                  /* the bytes the upload sampled: every uploaded level and face
+                   * (c->span), or level 0 of face 0 with TEX_MIPS=0 */
+                  u32 nb;
+                  if (mc->on) nb = c->span;
+                  else { rsx_tex_layout tl0; rsx_texture_layout(fmt, w, h, &tl0); nb = tc_level0_bytes(&tl0, w, h); }
+                  pre_csum = tex_csum(vm_base + c->off, nb); have_csum = 1;
+                  s_tc.st_csum++;
+                  ok = (pre_csum == c->csum);
+                  if (ok) c->use_frame = s_d3d.frame_count;
+              }
           }
           if (perf_on()) s_tc.st_val_s += perf_now() - t0;
           if (ok) { c->use_batch = s_tc.batch; return slot; } }
@@ -9859,7 +9866,7 @@ tc_reupload:;
 
     t->off = off; t->span = src_span; t->vol = vol;
     t->hash = pre_hash; t->csum = pre_csum;   /* both taken before the conversion read */
-    t->use_batch = s_tc.batch; t->vround = s_tcw.round;
+    t->use_batch = s_tc.batch; t->use_frame = s_d3d.frame_count; t->vround = s_tcw.round;
     if (g_tp_on) tp_note_upload(t, !t->mapped, w, h, fmt, cube, kmips, kpitch, nlv, src_span,
                                 tc_fz_src(&fzs, off, src_span));
     if (!t->mapped) {                         /* a new key (a stale one keeps its own) */
@@ -12975,6 +12982,7 @@ static void ssv_list_done(void)
 typedef struct { ID3DBlob* vs; u32 vmask, fmt; ID3D12PipelineState* pso; u64 used; } SscPso;
 static SscPso s_sscp[SSC_PSOS];              /* each holds a reference on its VS blob: the key stays unique */
 static int s_sscp_n;
+static int s_ssc_cons;                       /* 1 if conservative rasterisation is supported, 0 for standard fallback */
 static ID3DBlob* s_ssc_ps;                   /* the copy pixel shader */
 static ID3D12DescriptorHeap* s_ssc_rtv;      /* the copies' RTVs (MAX_OFF_RTS, CPU only) */
 static int ssc_fmt_ok(u32 dxgi)
@@ -12990,11 +12998,8 @@ static int ssc_on(void)
     if (rtsnap_reuse_on() < 2 || rsx_selfsample_mode() != 2) return 0;
     D3D12_FEATURE_DATA_D3D12_OPTIONS o;
     memset(&o, 0, sizeof o);
-    if (FAILED(s_d3d.device->lpVtbl->CheckFeatureSupport(s_d3d.device, D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof o)) ||
-        o.ConservativeRasterizationTier == D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED) {
-        fprintf(stderr, "[SELFSAMPLE] no conservative rasterisation: written copies are copied whole%c", 10);
-        return 0;
-    }
+    s_ssc_cons = (SUCCEEDED(s_d3d.device->lpVtbl->CheckFeatureSupport(s_d3d.device, D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof o)) &&
+                  o.ConservativeRasterizationTier != D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED) ? 1 : 0;
     static const char ps[] =
         "Texture2D<float4> p : register(t0);\n"
         "float4 main(float4 pos : SV_Position) : SV_Target0 { return p.Load(int3((int2)pos.xy, 0)); }\n";
@@ -13015,8 +13020,12 @@ static int ssc_on(void)
         s_ssc_rtv = NULL;
         return 0;
     }
-    fprintf(stderr, "[SELFSAMPLE] written copies are brought up to date over their writers' coverage "
-            "(conservative rasterisation tier %d)%c", (int)o.ConservativeRasterizationTier, 10);
+    if (s_ssc_cons)
+        fprintf(stderr, "[SELFSAMPLE] written copies are brought up to date over their writers' coverage "
+                "(conservative rasterisation tier %d)%c", (int)o.ConservativeRasterizationTier, 10);
+    else
+        fprintf(stderr, "[SELFSAMPLE] written copies are brought up to date over their writers' coverage "
+                "(standard rasterisation fallback)%c", 10);
     st = 1;
     return 1;
 }
@@ -13074,7 +13083,9 @@ static ID3D12PipelineState* ssc_pso(const D3D12DrawRecord* wd, u32 fmt)
     pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     pd.RasterizerState.DepthClipEnable = FALSE;
-    pd.RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
+    pd.RasterizerState.ConservativeRaster = s_ssc_cons
+        ? D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON
+        : D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
     D3D12_RENDER_TARGET_BLEND_DESC* bt = &pd.BlendState.RenderTarget[0];
     bt->SrcBlend = bt->SrcBlendAlpha = D3D12_BLEND_ONE;
     bt->DestBlend = bt->DestBlendAlpha = D3D12_BLEND_ZERO;
@@ -13243,7 +13254,7 @@ static void rt_selfsample(u32 d, int u, int rt, const D3D12DrawRecord* dr)
                 mode == 2 ? "copy before the draw" : "copy of this epoch (RT_SELFSAMPLE=1)", 10); }
     if (s_rtsnap_fr != s_rpc.frame_count) {  /* the last frame with copies: how many */
         static int nl = 0;
-        if (s_rtsnap_nc && (nl < 8 || s_rtsnap_nc > 64)) { nl++;
+        if (s_rtsnap_nc && (nl < 8 || rtsnap_census_on())) { nl++;
             fprintf(stderr, "[SELFSAMPLE] frame %llu: %u target copies%c",
                     (unsigned long long)s_rtsnap_fr, s_rtsnap_nc, 10); }
         s_rtsnap_fr = s_rpc.frame_count; s_rtsnap_nc = 0;
@@ -15086,8 +15097,16 @@ static int rt_async_ok(const RfPacket* p)
           diag = 0;
           for (int i = 0; env[i]; i++) if (getenv(env[i])) diag = 1;
       }
+#ifdef PS3RECOMP_UWP
+      /* UWP's ovl_backbuffer_pass only draws the self-contained D3D12 FPS HUD
+       * (rsx_uwp_fps_hud.h) with no walker/HWND state, so it is safe on RT. */
+      if (diag || perf_on() || p->grab || s_gp_probe_left > 0 || s_pl_min > 0)
+          return rt_why(RTW_DIAG);
+#else
       if (diag || perf_on() || p->grab || s_gp_probe_left > 0 || s_pl_min > 0 || p->ovl_bb)
-          return rt_why(RTW_DIAG); }
+          return rt_why(RTW_DIAG);
+#endif
+    }
     return 1;
 }
 static void render_frame_impl(void);

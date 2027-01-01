@@ -96,6 +96,8 @@ typedef struct sys_fs_fd_info {
     FILE*  fp;
     char   path[512];  /* host path */
     int    flags;
+    int    is_bik;     /* 1 if opened path ends with .bik (case-insensitive) */
+    int    bik_skip;   /* 1 if user requested instant cutscene skip on this fd */
 } sys_fs_fd_info;
 
 /* Directory descriptor entry */
