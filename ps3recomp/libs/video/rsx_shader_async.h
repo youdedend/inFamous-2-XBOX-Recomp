@@ -46,38 +46,30 @@ static void sc_path(const char* dir, const char* src, size_t len, const char* ta
     snprintf(path, cap, "%s\\%016llX%016llX_%s.dxbc", dir, h1, h2, target);
 }
 
-#ifdef PS3RECOMP_UWP
-/* UWP uses synchronous D3DCompile and no desktop cache files or workers. */
-static int sc_file_read(const char* path, ID3DBlob** out)
-{
-    (void)path;
-    if (out) *out = NULL;
-    return 0;
-}
-static HRESULT sc_build(const char* src, size_t len, const char* name, const char* target,
-                        const char* path, ID3DBlob** out, ID3DBlob** err)
-{
-    (void)path;
-    return D3DCompile(src, len, name, NULL, NULL, "main", target, 0, 0, out, err);
-}
-static struct {
-    int on;
-    int threads;
-    volatile int n_lo, n_hi;
-    volatile LONG built, failed, taken, waited, kicked;
-} s_scp = { -1 };
-static int sc_pool_start(int n) { (void)n; return 0; }
-static int sc_submit(const char* src, size_t len, const char* name, const char* target,
-                     const char* path, int hi)
-{
-    (void)src; (void)len; (void)name; (void)target; (void)path; (void)hi;
-    return 0;
-}
-static int sc_job_wait(const char* path) { (void)path; return 0; }
-#else
 /* A cache file that is a DXBC blob of its recorded size, or nothing. */
 static int sc_file_read(const char* path, ID3DBlob** out)
 {
+#ifdef PS3RECOMP_UWP
+    FILE* f = fopen(path, "rb");
+    if (!f) return 0;
+    ID3DBlob* b = NULL;
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long sz = ftell(f);
+        if (sz >= 32 && sz < (16 << 20) && fseek(f, 0, SEEK_SET) == 0 &&
+            SUCCEEDED(D3DCreateBlob((SIZE_T)sz, &b)) && b) {
+            unsigned char* p = (unsigned char*)b->lpVtbl->GetBufferPointer(b);
+            if (fread(p, 1, (size_t)sz, f) == (size_t)sz &&
+                p[0] == 'D' && p[1] == 'X' && p[2] == 'B' && p[3] == 'C' &&
+                (p[24] | (p[25] << 8) | (p[26] << 16) | ((unsigned)p[27] << 24)) == (unsigned)sz) {
+                fclose(f); *out = b;
+                return 1;
+            }
+            b->lpVtbl->Release(b);
+        }
+    }
+    fclose(f);
+    return 0;
+#else
     HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE) return 0;
     LARGE_INTEGER sz; ID3DBlob* b = NULL; DWORD got = 0;
@@ -94,6 +86,7 @@ static int sc_file_read(const char* path, ID3DBlob** out)
     }
     CloseHandle(f);
     return 0;
+#endif
 }
 
 /* D3DCompile, then the cache file (path "" = no cache): a temp file renamed
@@ -105,6 +98,20 @@ static HRESULT sc_build(const char* src, size_t len, const char* name, const cha
     if (path[0] && SUCCEEDED(hr) && *out) {
         char tmp[MAX_PATH + 112];
         snprintf(tmp, sizeof tmp, "%s.%lu.tmp", path, (unsigned long)GetCurrentThreadId());
+#ifdef PS3RECOMP_UWP
+        FILE* f = fopen(tmp, "wb");
+        if (f) {
+            size_t n = (size_t)(*out)->lpVtbl->GetBufferSize(*out);
+            int ok = (fwrite((*out)->lpVtbl->GetBufferPointer(*out), 1, n, f) == n);
+            fclose(f);
+            if (!ok) {
+                remove(tmp);
+            } else {
+                remove(path);
+                if (rename(tmp, path) != 0) remove(tmp);
+            }
+        }
+#else
         HANDLE f = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
         if (f != INVALID_HANDLE_VALUE) {
             DWORD n = (DWORD)(*out)->lpVtbl->GetBufferSize(*out), put = 0;
@@ -112,6 +119,7 @@ static HRESULT sc_build(const char* src, size_t len, const char* name, const cha
             CloseHandle(f);
             if (!ok || !MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) DeleteFileA(tmp);
         }
+#endif
     }
     return hr;
 }
@@ -266,8 +274,6 @@ static int sc_job_wait(const char* path)
     InterlockedIncrement(&s_scp.waited);
     return 1;
 }
-
-#endif /* !PS3RECOMP_UWP */
 
 /* ST1 (PSO_PREWARM, rsx_pso_list.h): DXBC blobs held in memory by their cache
  * file's name. The pipeline prewarm reads the shaders of the pipelines it

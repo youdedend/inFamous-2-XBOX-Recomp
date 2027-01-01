@@ -160,10 +160,6 @@ static __declspec(thread) int t_rt_render;   /* 1 on the render thread */
  * -----------------------------------------------------------------------*/
 static const char* sc_dir(void)
 {
-#ifdef PS3RECOMP_UWP
-    /* AppContainer shader cache I/O is disabled; sc_build compiles directly. */
-    return NULL;
-#else
     static char dir[MAX_PATH + 32];
     static int state = -1;                       /* -1 unknown, 0 off, 1 on */
     if (state < 0) {
@@ -171,6 +167,13 @@ static const char* sc_dir(void)
         state = (e && *e == '0') ? 0 : 1;
         if (state) {
             const char* d = getenv("SHADER_CACHE_DIR");
+#ifdef PS3RECOMP_UWP
+            if (d && *d) {
+                snprintf(dir, sizeof dir, "%s", d);
+            } else {
+                state = 0;
+            }
+#else
             if (d && *d) snprintf(dir, sizeof dir, "%s", d);
             else {
                 char exe[MAX_PATH]; DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH);
@@ -181,10 +184,10 @@ static const char* sc_dir(void)
             CreateDirectoryA(dir, NULL);         /* ERROR_ALREADY_EXISTS is fine */
             DWORD at = GetFileAttributesA(dir);
             if (at == INVALID_FILE_ATTRIBUTES || !(at & FILE_ATTRIBUTE_DIRECTORY)) state = 0;
+#endif
         }
     }
     return state ? dir : NULL;
-#endif
 }
 
 #include "rsx_shader_async.h"   /* sc_path / sc_file_read / sc_build and the compile workers */
@@ -220,21 +223,24 @@ static const char* sc_dir(void)
  * -----------------------------------------------------------------------*/
 static int sc_async_on(void)
 {
-#ifdef PS3RECOMP_UWP
-    return 0;
-#else
     if (s_scp.on >= 0) return s_scp.on;
     s_scp.on = 0;
     const char* e = getenv("SHADER_ASYNC");
     if ((e && *e == '0') || !sc_dir()) return 0;
+#ifdef PS3RECOMP_UWP
+    SYSTEM_INFO si_sc;
+    GetNativeSystemInfo(&si_sc);
+    int n = (int)(si_sc.dwNumberOfProcessors ? si_sc.dwNumberOfProcessors : 4) / 4;
+#else
     int n = (int)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) / 4;
+#endif
     const char* t = getenv("SHADER_THREADS");
     if (t && *t) n = atoi(t);
     else if (n > 4) n = 4;
+    if (n < 1) n = 1;
     if (!sc_pool_start(n)) return 0;
     printf("[shader] %d compile worker(s) (SHADER_THREADS), below-normal priority\n", s_scp.threads);
     return 1;
-#endif
 }
 
 /* dxname (48 bytes, may be NULL): the cache file's name, "" without the cache

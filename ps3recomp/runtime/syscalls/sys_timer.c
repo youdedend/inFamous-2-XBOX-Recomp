@@ -518,7 +518,9 @@ static int64_t sys_timer_usleep_body(ppu_context* ctx)
     if (wev_usleep(ctx, usec)) return CELL_OK;
     /* Use high-resolution sleep via waitable timer for better precision */
     if (usec >= 1000) {
-        HANDLE timer = CreateWaitableTimerW(NULL, TRUE, NULL);
+        HANDLE timer = CreateWaitableTimerExW(NULL, NULL,
+            0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+        if (!timer) timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
         if (timer) {
             LARGE_INTEGER due;
             due.QuadPart = -((LONGLONG)usec * 10); /* 100ns units, negative = relative */

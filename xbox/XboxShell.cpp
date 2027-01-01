@@ -536,10 +536,13 @@ struct XboxShell : winrt::implements<XboxShell, IFrameworkViewSource, IFramework
                     m_ui.SetLogTail(BootLog::Instance().Tail());
                     m_lastLogMs = now;
                 }
+                if (m_guestRunning.load()) continue;
                 std::string error;
                 if (!m_overlay.DrawFrame(m_ui, now, error)) {
-                    Log("XboxShell: frame failed: %s", error.c_str());
-                    m_ui.SetLaunchError(error);
+                    if (!m_guestRunning.load()) {
+                        Log("XboxShell: frame failed: %s", error.c_str());
+                        m_ui.SetLaunchError(error);
+                    }
                     Sleep(16);
                 }
             }
@@ -986,8 +989,10 @@ private:
             : storage;
         const std::string hdd0 = Join(writableRoot, "hdd0");
         const std::string hdd1 = Join(writableRoot, "hdd1");
+        const std::string shadercache = Join(writableRoot, "shadercache");
         CreateDirectoryFromAppW(Widen(hdd0).c_str(), nullptr);
         CreateDirectoryFromAppW(Widen(hdd1).c_str(), nullptr);
+        CreateDirectoryFromAppW(Widen(shadercache).c_str(), nullptr);
         const std::string iso = scan.isoPath;
         struct Publication { const char* name; const char* value; };
         const Publication values[] = {
@@ -1077,6 +1082,8 @@ private:
         cfg.hdd0_root = Join(writableRoot, "hdd0");
         cfg.hdd1_root = Join(writableRoot, "hdd1");
         cfg.iso_path = scan.isoPath;
+        SaveIf2Ini();
+        cfg.settings = xbox::ui::If2IniValues(m_if2Text);
         cfg.eboot_path = ResolveLaunchEbootPath(scan, cfg.disc_root, cfg.hdd0_root, cfg.local_state_root);
         if (cfg.eboot_path.empty()) {
             m_ui.SetLaunchError("Decrypted EBOOT.elf not found. Copy EBOOT.elf to PS3_GAME\\USRDIR\\ or LocalState\\EBOOT.elf.");

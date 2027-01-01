@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <map>
 #include <string>
 
 struct If2GuestLaunchConfig {
@@ -14,6 +15,7 @@ struct If2GuestLaunchConfig {
     std::string iso_path;
     std::string local_state_root;
     std::string installed_location;
+    std::map<std::string, std::string> settings;
 };
 
 // Returns true for full-lift / runtime-link builds, false for the public dry-run shell.

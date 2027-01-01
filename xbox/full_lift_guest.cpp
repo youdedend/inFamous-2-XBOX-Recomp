@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <io.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -32,6 +33,50 @@ static std::string JoinWinPath(std::string const& base, const char* leaf) {
     return base + "\\" + leaf;
 }
 
+static void SetEnvDefault(const char* name, const char* value) {
+    const char* existing = std::getenv(name);
+    if (!existing || !*existing) {
+        _putenv_s(name, value);
+    }
+}
+
+static void ApplyIf2Settings(std::map<std::string, std::string> const& settings) {
+    auto get = [&](const char* key) -> std::string {
+        auto it = settings.find(key);
+        return (it != settings.end()) ? it->second : std::string();
+    };
+    const std::string fps = get("IF2_FPS");
+    if (fps == "30") _putenv_s("FPS_CAP", "30");
+    else if (fps == "60") _putenv_s("FPS_CAP", "60");
+
+    const std::string vsync = get("IF2_VSYNC");
+    if (vsync == "0") _putenv_s("PRESENT_SYNC", "0");
+    else if (vsync == "1") _putenv_s("PRESENT_SYNC", "1");
+
+    const std::string aniso = get("IF2_ANISO");
+    if (aniso == "auto") _putenv_s("TEX_AF", "16");
+    else if (aniso == "1") _putenv_s("TEX_AF", "game");
+    else if (aniso == "4" || aniso == "8" || aniso == "16") _putenv_s("TEX_AF", aniso.c_str());
+
+    const std::string aa = get("IF2_AA");
+    if (!aa.empty()) _putenv_s("GFX_AA", (aa == "fxaa") ? "fast" : "off");
+
+    const std::string sharpen = get("IF2_SHARPEN");
+    if (sharpen == "low") _putenv_s("GFX_SHARPEN", "20");
+    else if (sharpen == "medium") _putenv_s("GFX_SHARPEN", "45");
+    else if (sharpen == "high") _putenv_s("GFX_SHARPEN", "75");
+    else if (!sharpen.empty()) _putenv_s("GFX_SHARPEN", "0");
+
+    const std::string res = get("IF2_RES");
+    if (res == "1440p") _putenv_s("RES_SCALE", "2");
+    else if (res == "4k") _putenv_s("RES_SCALE", "3");
+    else if (!res.empty()) _putenv_s("RES_SCALE", "0");
+
+    const std::string ss = get("IF2_SAVE_STATES");
+    if (ss == "0") _putenv_s("SAVESTATES", "0");
+    else if (ss == "1") _putenv_s("SAVESTATES", "1");
+}
+
 int if2_guest_launch(If2GuestLaunchConfig const& cfg, std::string& error_out) {
     if (!cfg.core_window) {
         error_out = "CoreWindow handle is null";
@@ -53,16 +98,33 @@ int if2_guest_launch(If2GuestLaunchConfig const& cfg, std::string& error_out) {
     if (!cfg.hdd0_root.empty()) _putenv_s("PS3_HDD0_ROOT", cfg.hdd0_root.c_str());
     if (!cfg.hdd1_root.empty()) _putenv_s("PS3_HDD1_ROOT", cfg.hdd1_root.c_str());
     _putenv_s("PS3_ISO_PATH", cfg.iso_path.c_str());
+
+    // Play-mode defaults (matches desktop play_mode_setup(), only when unset).
+    SetEnvDefault("PS3_TITLE", "inFamous 2");
+    SetEnvDefault("SPU_DMA_REPEAT_LIMIT", "100000000");
+    SetEnvDefault("SPU_INTERP_UNLIFTED", "1");
+    SetEnvDefault("PS3_VERBOSE", "0");
+    SetEnvDefault("PS3_NULL_READ_MAX", "400");
+    SetEnvDefault("PS3_NULL_READ_STACK", "40");
+    SetEnvDefault("D3D12_DRED", "0");
+    SetEnvDefault("FPS_LOG", "1");
     if (!cfg.local_state_root.empty()) {
         _putenv_s("IF2_LOCAL_STATE_ROOT", cfg.local_state_root.c_str());
+        const std::string shaderCache = JoinWinPath(cfg.local_state_root, "shadercache");
+        const std::string optionsIni = JoinWinPath(cfg.local_state_root, "options.ini");
+        SetEnvDefault("SHADER_CACHE_DIR", shaderCache.c_str());
+        SetEnvDefault("OPTIONS_CONFIG", optionsIni.c_str());
+
         const std::string runtimeLog = JoinWinPath(cfg.local_state_root, "if2_runtime.log");
         if (std::freopen(runtimeLog.c_str(), "w", stdout)) {
             std::setvbuf(stdout, nullptr, _IONBF, 0);
-        }
-        if (std::freopen(runtimeLog.c_str(), "a", stderr)) {
+            _dup2(_fileno(stdout), _fileno(stderr));
             std::setvbuf(stderr, nullptr, _IONBF, 0);
         }
     }
+
+    // Apply launcher if2.ini settings before ps3_app_main starts.
+    ApplyIf2Settings(cfg.settings);
 
     {
         char msg[512];
