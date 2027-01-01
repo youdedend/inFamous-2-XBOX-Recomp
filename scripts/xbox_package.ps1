@@ -81,6 +81,9 @@ Get-ChildItem $assets -Force |
 foreach ($name in $required) {
     Copy-Item (Join-Path $RuntimeDllDir $name) (Join-Path $stage $name)
 }
+# D3DCompile is a runtime dependency of the video backend; stage the SDK
+# redistributable rather than relying on a developer machine's installation.
+Copy-Item $d3dCompilerDll (Join-Path $stage 'd3dcompiler_47.dll')
 
 $package = Join-Path $out 'InFamous2Xbox.msix'
 & $makeappxPath pack /d $stage /p $package /o
