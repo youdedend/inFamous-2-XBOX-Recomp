@@ -255,6 +255,9 @@ jobs:
               -KeyUsage DigitalSignature `
               -NotAfter ((Get-Date).AddYears(1))
             if ($cert.Subject -ne 'CN=InFamous2Xbox') { throw 'Unexpected signing certificate subject' }
+            if (-not (Get-ChildItem -Path 'Cert:\CurrentUser\My' -Thumbprint $cert.Thumbprint -ErrorAction SilentlyContinue)) {
+              throw 'The new signing certificate is not present in the current-user My store'
+            }
             $publicCert = Join-Path $packageDir 'InFamous2Xbox.cer'
             Export-Certificate -Cert $cert -FilePath $publicCert -Type CERT
             $signtool = Get-Command signtool.exe -CommandType Application -ErrorAction SilentlyContinue
@@ -273,7 +276,7 @@ jobs:
             }
             if (-not $signtool) { throw 'signtool.exe was not found in PATH or the x64 Windows SDK' }
             $signtoolPath = $signtool.Source
-            & $signtoolPath sign /s My /n $cert.Subject /fd SHA256 /d 'inFAMOUS 2 Xbox dry-run' $package *> $signingLog
+            & $signtoolPath sign /s My /sha1 $cert.Thumbprint /fd SHA256 $package *> $signingLog
             $signExit = $LASTEXITCODE
             Get-Content -LiteralPath $signingLog | ForEach-Object { Write-Host $_ }
             if ($signExit -ne 0) {
