@@ -2796,7 +2796,11 @@ static int init_d3d12(u32 width, u32 height)
     if (s_rs.win) rs_window_setup(width, height);   /* RES_SCALE / upscale: private guest backbuffers */
     if (s_rs.win)
         fprintf(stderr, "[upscale] window-sized swap chain %ux%u%s: %s%s from the %s; %s%s%c", s_rs_sc_w, s_rs_sc_h,
+#ifdef PS3RECOMP_UWP
+                " (present = stretch: the whole window)",
+#else
                 s_view_hwnd ? " (the picture's view, bars outside it)" : " (present = stretch: the whole window)",
+#endif
                 s_rs.req >= 2 ? (s_rs.filter ? "downsample kernel " : "downsample: box / area average")
                               : "our upscale, ",
                 s_rs.req >= 2 && !s_rs.filter ? "" : rsx_up_name(s_rs.filter),
