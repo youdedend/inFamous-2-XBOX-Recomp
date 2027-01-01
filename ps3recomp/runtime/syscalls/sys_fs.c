@@ -587,8 +587,9 @@ int64_t sys_fs_read(ppu_context* ctx)
     if (f->is_bik) {
         if (!f->bik_skip && cellPad_host_skip_requested()) {
             f->bik_skip = 1;
-            fprintf(stderr, "[sys_fs] Bink skip triggered on fd=%d (%s) -> returning EOF\n",
+            fprintf(stderr, "[bink-skip] triggered on fd=%d (%s) -> returning EOF\n",
                     fd, f->path);
+            fflush(stderr);
         }
         if (f->bik_skip) {
             if (nread_addr != 0)

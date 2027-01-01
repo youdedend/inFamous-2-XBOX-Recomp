@@ -12982,7 +12982,6 @@ static void ssv_list_done(void)
 typedef struct { ID3DBlob* vs; u32 vmask, fmt; ID3D12PipelineState* pso; u64 used; } SscPso;
 static SscPso s_sscp[SSC_PSOS];              /* each holds a reference on its VS blob: the key stays unique */
 static int s_sscp_n;
-static int s_ssc_cons;                       /* 1 if conservative rasterisation is supported, 0 for standard fallback */
 static ID3DBlob* s_ssc_ps;                   /* the copy pixel shader */
 static ID3D12DescriptorHeap* s_ssc_rtv;      /* the copies' RTVs (MAX_OFF_RTS, CPU only) */
 static int ssc_fmt_ok(u32 dxgi)
@@ -12998,8 +12997,11 @@ static int ssc_on(void)
     if (rtsnap_reuse_on() < 2 || rsx_selfsample_mode() != 2) return 0;
     D3D12_FEATURE_DATA_D3D12_OPTIONS o;
     memset(&o, 0, sizeof o);
-    s_ssc_cons = (SUCCEEDED(s_d3d.device->lpVtbl->CheckFeatureSupport(s_d3d.device, D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof o)) &&
-                  o.ConservativeRasterizationTier != D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED) ? 1 : 0;
+    if (FAILED(s_d3d.device->lpVtbl->CheckFeatureSupport(s_d3d.device, D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof o)) ||
+        o.ConservativeRasterizationTier == D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED) {
+        fprintf(stderr, "[SELFSAMPLE] no conservative rasterisation: written copies are copied whole%c", 10);
+        return 0;
+    }
     static const char ps[] =
         "Texture2D<float4> p : register(t0);\n"
         "float4 main(float4 pos : SV_Position) : SV_Target0 { return p.Load(int3((int2)pos.xy, 0)); }\n";
@@ -13020,12 +13022,8 @@ static int ssc_on(void)
         s_ssc_rtv = NULL;
         return 0;
     }
-    if (s_ssc_cons)
-        fprintf(stderr, "[SELFSAMPLE] written copies are brought up to date over their writers' coverage "
-                "(conservative rasterisation tier %d)%c", (int)o.ConservativeRasterizationTier, 10);
-    else
-        fprintf(stderr, "[SELFSAMPLE] written copies are brought up to date over their writers' coverage "
-                "(standard rasterisation fallback)%c", 10);
+    fprintf(stderr, "[SELFSAMPLE] written copies are brought up to date over their writers' coverage "
+            "(conservative rasterisation tier %d)%c", (int)o.ConservativeRasterizationTier, 10);
     st = 1;
     return 1;
 }
@@ -13083,9 +13081,7 @@ static ID3D12PipelineState* ssc_pso(const D3D12DrawRecord* wd, u32 fmt)
     pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
     pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
     pd.RasterizerState.DepthClipEnable = FALSE;
-    pd.RasterizerState.ConservativeRaster = s_ssc_cons
-        ? D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON
-        : D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+    pd.RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON;
     D3D12_RENDER_TARGET_BLEND_DESC* bt = &pd.BlendState.RenderTarget[0];
     bt->SrcBlend = bt->SrcBlendAlpha = D3D12_BLEND_ONE;
     bt->DestBlend = bt->DestBlendAlpha = D3D12_BLEND_ZERO;
