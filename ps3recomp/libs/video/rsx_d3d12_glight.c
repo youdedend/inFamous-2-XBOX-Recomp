@@ -382,7 +382,7 @@ static int gl_init(void)
                 D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&s_tex[i]))) return 0;
         s_tex_st[i] = D3D12_RESOURCE_STATE_COPY_DEST;
     }
-    { const char* ge = getenv("GLIGHT_GBUF_GPU"); s_cap_on = !s_verify && !(ge && *ge == '0'); }
+    { const char* ge = getenv("GLIGHT_GBUF_GPU"); s_cap_on = !s_verify && (ge && *ge == '1'); }
     if (s_cap_on) {
         s_gin = gl_buffer(s_in_bytes, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
         for (int i = 0; i < 4 && s_gin; i++)

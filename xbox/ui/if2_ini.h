@@ -61,6 +61,15 @@ inline const std::vector<If2Field>& If2Fields() {
         f.push_back({"IF2_SAVE_STATES", "Save States", "1",
             "Allow save-state support in Round 2. Round 1 only persists this preference.", true,
             {{"1", "ON (Default)"}, {"0", "OFF"}}});
+        f.push_back({"IF2_GLIGHT", "GPU Lighting", "1",
+            "Run deferred lighting on the GPU (GLIGHT=1) or fall back to SPU lighting (GLIGHT=0).", true,
+            {{"1", "ON (Default)"}, {"0", "OFF"}}});
+        f.push_back({"IF2_TEX_PLACED", "Placed Textures", "1",
+            "Use D3D12 placed texture resources (TEX_PLACED=1) or committed resources (TEX_PLACED=0).", true,
+            {{"1", "ON (Default)"}, {"0", "OFF"}}});
+        f.push_back({"IF2_SKIP_MOVIES", "Skip Intro/Cutscene Movies", "1",
+            "Skip splash and cutscene BIK movies (movies/cutscene/v_*, splash_*).", true,
+            {{"1", "ON (Default)"}, {"0", "OFF"}}});
         return f;
     }();
     return fields;

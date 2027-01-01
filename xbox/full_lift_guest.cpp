@@ -54,8 +54,7 @@ static void ApplyIf2Settings(std::map<std::string, std::string> const& settings)
     else if (vsync == "1") _putenv_s("PRESENT_SYNC", "1");
 
     const std::string aniso = get("IF2_ANISO");
-    if (aniso == "auto") _putenv_s("TEX_AF", "16");
-    else if (aniso == "1") _putenv_s("TEX_AF", "game");
+    if (aniso == "auto" || aniso == "1") _putenv_s("TEX_AF", "game");
     else if (aniso == "4" || aniso == "8" || aniso == "16") _putenv_s("TEX_AF", aniso.c_str());
 
     const std::string aa = get("IF2_AA");
@@ -75,6 +74,15 @@ static void ApplyIf2Settings(std::map<std::string, std::string> const& settings)
     const std::string ss = get("IF2_SAVE_STATES");
     if (ss == "0") _putenv_s("SAVESTATES", "0");
     else if (ss == "1") _putenv_s("SAVESTATES", "1");
+
+    const std::string glight = get("IF2_GLIGHT");
+    if (glight == "0" || glight == "1") _putenv_s("GLIGHT", glight.c_str());
+
+    const std::string texPlaced = get("IF2_TEX_PLACED");
+    if (texPlaced == "0" || texPlaced == "1") _putenv_s("TEX_PLACED", texPlaced.c_str());
+
+    const std::string skipMovies = get("IF2_SKIP_MOVIES");
+    if (skipMovies == "0" || skipMovies == "1") _putenv_s("IF2_SKIP_MOVIES", skipMovies.c_str());
 }
 
 int if2_guest_launch(If2GuestLaunchConfig const& cfg, std::string& error_out) {
@@ -108,6 +116,8 @@ int if2_guest_launch(If2GuestLaunchConfig const& cfg, std::string& error_out) {
     SetEnvDefault("PS3_NULL_READ_STACK", "40");
     SetEnvDefault("D3D12_DRED", "0");
     SetEnvDefault("FPS_LOG", "1");
+    SetEnvDefault("GLIGHT_GBUF_GPU", "0");
+    SetEnvDefault("IF2_SKIP_MOVIES", "1");
     if (!cfg.local_state_root.empty()) {
         _putenv_s("IF2_LOCAL_STATE_ROOT", cfg.local_state_root.c_str());
         const std::string shaderCache = JoinWinPath(cfg.local_state_root, "shadercache");
@@ -118,7 +128,9 @@ int if2_guest_launch(If2GuestLaunchConfig const& cfg, std::string& error_out) {
         const std::string runtimeLog = JoinWinPath(cfg.local_state_root, "if2_runtime.log");
         if (std::freopen(runtimeLog.c_str(), "w", stdout)) {
             std::setvbuf(stdout, nullptr, _IONBF, 0);
-            _dup2(_fileno(stdout), _fileno(stderr));
+        }
+        const std::string stderrLog = JoinWinPath(cfg.local_state_root, "if2_stderr.log");
+        if (std::freopen(stderrLog.c_str(), "w", stderr)) {
             std::setvbuf(stderr, nullptr, _IONBF, 0);
         }
     }

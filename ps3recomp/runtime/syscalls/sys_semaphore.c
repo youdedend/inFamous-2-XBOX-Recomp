@@ -408,8 +408,28 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx)
         /* Bounded slices keep timed waits on the QPC deadline. An untimed
          * wait is sliced too while a save-state switch is set (ss_slice_ms;
          * INFINITE otherwise), so a blocked thread notices a stop. */
+#ifdef PS3RECOMP_UWP
+        if (timeout_us > 0) {
+            HANDLE timer = CreateWaitableTimerExW(NULL, NULL,
+                0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+            if (!timer) timer = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
+            if (timer) {
+                LARGE_INTEGER due;
+                due.QuadPart = -10000LL; /* 1 ms bounded slice in 100ns units */
+                SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE);
+                HANDLE objs[2] = { s->sem_handle, timer };
+                WaitForMultipleObjects(2, objs, FALSE, INFINITE);
+                CloseHandle(timer);
+            } else {
+                WaitForSingleObject(s->sem_handle, 1);
+            }
+        } else {
+            WaitForSingleObject(s->sem_handle, (DWORD)ss_slice_ms(INFINITE));
+        }
+#else
         DWORD ms = (timeout_us == 0) ? (DWORD)ss_slice_ms(INFINITE) : 1;
         WaitForSingleObject(s->sem_handle, ms);
+#endif
 
         EnterCriticalSection(&s->value_lock);
         if (s->waiters > 0) s->waiters--;
