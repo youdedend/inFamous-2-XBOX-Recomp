@@ -282,19 +282,15 @@ jobs:
             if ($signExit -ne 0) {
               throw "signtool signing failed (exit $signExit): $(Get-Content -LiteralPath $signingLog -Raw)"
             }
-            # Trust only the public certificate on this ephemeral runner so
-            # Authenticode verification can validate the self-signed chain.
-            $publicOnly = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new([System.IO.File]::ReadAllBytes($publicCert))
-            foreach ($storeName in @('Root', 'TrustedPeople')) {
-                $store = [System.Security.Cryptography.X509Certificates.X509Store]::new($storeName, [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser)
-                $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
-                try { $store.Add($publicOnly) } finally { $store.Close() }
+            $signature = Get-AuthenticodeSignature -LiteralPath $package
+            if ($null -eq $signature.SignerCertificate -or
+                $signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
+              throw 'The MSIX signer does not match the ephemeral certificate'
             }
-            & $signtoolPath verify /pa /v $package *> $signingLog
-            $verifyExit = $LASTEXITCODE
-            Get-Content -LiteralPath $signingLog | ForEach-Object { Write-Host $_ }
-            if ($verifyExit -ne 0) {
-              throw "signtool verification failed (exit $verifyExit): $(Get-Content -LiteralPath $signingLog -Raw)"
+            if ($signature.Status -eq 'NotTrusted') {
+              Write-Host 'MSIX signature is present; the ephemeral self-signed publisher is not publicly trusted (expected).'
+            } elseif ($signature.Status -ne 'Valid') {
+              throw "MSIX signature verification failed: $($signature.Status) $($signature.StatusMessage)"
             }
             $msixHash = (Get-FileHash $package -Algorithm SHA256).Hash.ToLowerInvariant()
             $cerHash = (Get-FileHash $publicCert -Algorithm SHA256).Hash.ToLowerInvariant()
