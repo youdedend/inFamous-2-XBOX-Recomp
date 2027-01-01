@@ -56,6 +56,16 @@ jobs:
       recomp_mode: ${{ steps.prepare_recomp.outputs.recomp_mode }}
     steps:
       - uses: actions/checkout@v4
+      - name: Preflight before compiling
+        shell: pwsh
+        run: |
+          $preflightOutput = @(python scripts/xbox_preflight_audit.py --root . --scorecard 2>&1)
+          $preflightExit = $LASTEXITCODE
+          $preflightOutput | ForEach-Object { Write-Host $_ }
+          if ($preflightExit -ne 0) {
+            throw "Preflight failed (exit $preflightExit): $($preflightOutput -join [Environment]::NewLine)"
+          }
+
       - name: Prepare recomp mode (dryrun or full)
         id: prepare_recomp
         shell: pwsh
@@ -110,16 +120,6 @@ jobs:
           Add-Content $env:GITHUB_PATH $exe.DirectoryName
           "SCCACHE_DIR=$($env:RUNNER_TEMP)\sccache-cache" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
           "SCCACHE_CACHE_SIZE=4G" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Preflight before compiling
-        shell: pwsh
-        run: |
-          $preflightOutput = @(python scripts/xbox_preflight_audit.py --root . --scorecard 2>&1)
-          $preflightExit = $LASTEXITCODE
-          $preflightOutput | ForEach-Object { Write-Host $_ }
-          if ($preflightExit -ne 0) {
-            throw "Preflight failed (exit $preflightExit): $($preflightOutput -join [Environment]::NewLine)"
-          }
 
       - name: Configure MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -306,6 +306,11 @@ jobs:
       - name: Audit executable imports
         shell: pwsh
         run: |
+          if ($env:EFFECTIVE_RECOMP_MODE -eq 'full') {
+            foreach ($tmpDir in @('game', 'build-recomp-inputs')) {
+              if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
+            }
+          }
           $exe = Get-ChildItem build-uwp -Recurse -File -Filter InFamous2Recomp.exe | Select-Object -First 1
           if (-not $exe) { throw 'Built executable not found' }
           $log = Join-Path (Join-Path $PWD 'build-uwp') 'imports.txt'
