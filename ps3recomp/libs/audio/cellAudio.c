@@ -110,6 +110,7 @@ extern uint32_t sys_event_queue_create_direct(uint64_t key, int32_t size);
 /* Portable threading */
 #ifdef _WIN32
   #include <windows.h>
+  #include <process.h>   /* _beginthreadex for the mixing thread */
   typedef HANDLE thread_t;
   typedef CRITICAL_SECTION mutex_t;
   #define mutex_init(m)    InitializeCriticalSection(m)
@@ -1061,7 +1062,7 @@ static void audio_mix_one_block(void)
         if (vol_id == -2) { vol_id = opt_find("volume"); mute_id = opt_find("mute_unfocused"); }
         float g = vol_id >= 0 ? (float)opt_i(vol_id) / 100.0f : 1.0f;
         if (g < 0.0f) g = 1.0f;
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
         if (mute_id >= 0 && opt_i(mute_id)) {
             static ULONGLONG fg_t;
             static int in_front = 1;
