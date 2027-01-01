@@ -4,6 +4,7 @@
 #include "if2_gamepad_bridge.h"
 #include "if2_gamepad_math.h"
 
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Gaming.Input.h>
 
 #include <algorithm>
