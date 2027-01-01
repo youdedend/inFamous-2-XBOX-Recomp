@@ -139,7 +139,7 @@ target_compile_definitions(if2_uwp_adapters PRIVATE
     PS3RECOMP_UWP UNICODE _UNICODE
     _CRT_SECURE_NO_WARNINGS _CRT_SECURE_NO_DEPRECATE)
 target_compile_options(if2_uwp_adapters PRIVATE
-    /W4 /EHsc /permissive- /arch:AVX2 /clang:-ffp-contract=off)
+    /W4 /EHsc /permissive- /arch:AVX2 /Gy /clang:-ffp-contract=off)
 target_link_libraries(if2_uwp_adapters PRIVATE WindowsApp xaudio2.lib)
 
 # Public dry-run source set.  ppu_recomp_stub.c supplies only an empty function
@@ -171,7 +171,7 @@ target_link_directories(InFamous2Recomp BEFORE PRIVATE "${IF2_VC_STORE_LIBDIR}")
 target_link_libraries(InFamous2Recomp PRIVATE
     if2_uwp_adapters
     WindowsApp OneCore d3d12 dxgi d3d11 d2d1 dwrite windowscodecs)
-target_link_options(InFamous2Recomp PRIVATE "/NODEFAULTLIB:kernel32.lib")
+target_link_options(InFamous2Recomp PRIVATE "/NODEFAULTLIB:kernel32.lib" "/OPT:REF")
 set_target_properties(InFamous2Recomp PROPERTIES
     OUTPUT_NAME "InFamous2Recomp"
     WIN32_EXECUTABLE TRUE)
