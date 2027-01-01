@@ -72,6 +72,14 @@
 #include <process.h>     /* _getpid */
 #include <direct.h>      /* _mkdir, and the UCRT's one-argument mkdir() */
 
+/* UCRT defines the individual access values but not the POSIX mask. */
+#ifndef _O_ACCMODE
+#  define _O_ACCMODE (_O_RDONLY | _O_WRONLY | _O_RDWR)
+#endif
+#ifndef O_ACCMODE
+#  define O_ACCMODE _O_ACCMODE
+#endif
+
 /*
  * Move the UCRT's one-argument mkdir() aside, then let `mkdir` be the
  * two-argument POSIX shim. The token in the UCRT's own declaration is a macro

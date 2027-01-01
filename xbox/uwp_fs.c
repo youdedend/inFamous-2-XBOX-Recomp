@@ -273,7 +273,7 @@ DIR* opendir(const char* path)
     /* Do not produce a doubled separator for an already terminated path or
      * for a drive root such as E:\\. */
     const size_t n = strlen(path);
-    const int separator = (path[n - 1] == '\\' || path[n - 1] == '/') ? "" : "\\";
+    const char* separator = (path[n - 1] == '\\' || path[n - 1] == '/') ? "" : "\\";
     const int written = snprintf(d->pattern, sizeof d->pattern, "%s%s*", path, separator);
     if (written < 0 || (size_t)written >= sizeof d->pattern) {
         free(d);
