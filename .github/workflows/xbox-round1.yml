@@ -282,7 +282,15 @@ jobs:
             if ($signExit -ne 0) {
               throw "signtool signing failed (exit $signExit): $(Get-Content -LiteralPath $signingLog -Raw)"
             }
-            & $signtoolPath verify /v $package *> $signingLog
+            # Trust only the public certificate on this ephemeral runner so
+            # Authenticode verification can validate the self-signed chain.
+            $publicOnly = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new([System.IO.File]::ReadAllBytes($publicCert))
+            foreach ($storeName in @('Root', 'TrustedPeople')) {
+                $store = [System.Security.Cryptography.X509Certificates.X509Store]::new($storeName, [System.Security.Cryptography.X509Certificates.StoreLocation]::CurrentUser)
+                $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+                try { $store.Add($publicOnly) } finally { $store.Close() }
+            }
+            & $signtoolPath verify /pa /v $package *> $signingLog
             $verifyExit = $LASTEXITCODE
             Get-Content -LiteralPath $signingLog | ForEach-Object { Write-Host $_ }
             if ($verifyExit -ne 0) {
