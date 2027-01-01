@@ -384,7 +384,9 @@ jobs:
       - name: Package unsigned MSIX
         shell: pwsh
         run: |
-          $pkgArgs = @('-BuildDir', 'build-uwp', '-OutputDir', 'build-uwp/package', '-RuntimeDllDir', $env:RUNTIME_DLL_DIR)
+          $pkgVersion = "0.1.$($env:GITHUB_RUN_NUMBER).0"
+          Write-Host ("::notice title=Staged MSIX Version::" + $pkgVersion)
+          $pkgArgs = @('-BuildDir', 'build-uwp', '-OutputDir', 'build-uwp/package', '-RuntimeDllDir', $env:RUNTIME_DLL_DIR, '-PackageVersion', $pkgVersion)
           if ($env:EFFECTIVE_RECOMP_MODE -eq 'full') {
             $pkgArgs += @('-PrxDir', 'generated/prx')
           }
@@ -393,29 +395,22 @@ jobs:
 
       - name: Sign MSIX and export public certificate
         shell: pwsh
+        env:
+          XBOX_SIGN_PFX_B64: ${{ secrets.XBOX_SIGN_PFX_B64 }}
+          XBOX_SIGN_PFX_PASS: ${{ secrets.XBOX_SIGN_PFX_PASS }}
         run: |
           $ErrorActionPreference = 'Stop'
           $packageDir = Join-Path $PWD 'build-uwp/package'
           $package = Join-Path $packageDir 'InFamous2Xbox.msix'
           $signingDir = Join-Path $env:RUNNER_TEMP 'if2-signing'
           $signingLog = Join-Path $signingDir 'signtool.log'
+          $cert = $null
+          $ephemeral = $false
           try {
             if (-not (Test-Path $package)) { throw "Packaged MSIX not found: $package" }
             if (Test-Path $signingDir) { Remove-Item -Recurse -Force $signingDir }
             New-Item -ItemType Directory -Path $signingDir -Force | Out-Null
-            $cert = New-SelfSignedCertificate `
-              -Subject 'CN=InFamous2Xbox' `
-              -Type CodeSigningCert `
-              -CertStoreLocation 'Cert:\CurrentUser\My' `
-              -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
-              -KeyUsage DigitalSignature `
-              -NotAfter ((Get-Date).AddYears(1))
-            if ($cert.Subject -ne 'CN=InFamous2Xbox') { throw 'Unexpected signing certificate subject' }
-            $storeCert = Get-ChildItem -Path 'Cert:\CurrentUser\My' -ErrorAction SilentlyContinue |
-              Where-Object { $_.Thumbprint -eq $cert.Thumbprint } | Select-Object -First 1
-            if (-not $storeCert) { throw 'The new signing certificate is not present in the current-user My store' }
             $publicCert = Join-Path $packageDir 'InFamous2Xbox.cer'
-            Export-Certificate -Cert $cert -FilePath $publicCert -Type CERT
             $signtool = Get-Command signtool.exe -CommandType Application -ErrorAction SilentlyContinue
             if (-not $signtool) {
               $sdkRoots = @($env:WindowsSdkDir, 'C:\Program Files (x86)\Windows Kits\10') |
@@ -432,8 +427,39 @@ jobs:
             }
             if (-not $signtool) { throw 'signtool.exe was not found in PATH or the x64 Windows SDK' }
             $signtoolPath = $signtool.Source
-            & $signtoolPath sign /s My /sha1 $cert.Thumbprint /fd SHA256 $package *> $signingLog
-            $signExit = $LASTEXITCODE
+
+            if (-not [string]::IsNullOrWhiteSpace($env:XBOX_SIGN_PFX_B64) -and
+                -not [string]::IsNullOrWhiteSpace($env:XBOX_SIGN_PFX_PASS)) {
+              $pfxPath = Join-Path $signingDir 'cert.pfx'
+              [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:XBOX_SIGN_PFX_B64.Trim()))
+              $x509 = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(
+                $pfxPath,
+                $env:XBOX_SIGN_PFX_PASS,
+                [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable)
+              $cert = $x509
+              if ($cert.Subject -ne 'CN=InFamous2Xbox') { throw "Unexpected persistent signing certificate subject: $($cert.Subject)" }
+              [System.IO.File]::WriteAllBytes($publicCert, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+              Write-Host ("::notice title=Signing certificate::persistent SHA1=" + $cert.Thumbprint)
+              & $signtoolPath sign /f $pfxPath /p $env:XBOX_SIGN_PFX_PASS /fd SHA256 $package *> $signingLog
+              $signExit = $LASTEXITCODE
+            } else {
+              $ephemeral = $true
+              $cert = New-SelfSignedCertificate `
+                -Subject 'CN=InFamous2Xbox' `
+                -Type CodeSigningCert `
+                -CertStoreLocation 'Cert:\CurrentUser\My' `
+                -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
+                -KeyUsage DigitalSignature `
+                -NotAfter ((Get-Date).AddYears(1))
+              if ($cert.Subject -ne 'CN=InFamous2Xbox') { throw 'Unexpected signing certificate subject' }
+              $storeCert = Get-ChildItem -Path 'Cert:\CurrentUser\My' -ErrorAction SilentlyContinue |
+                Where-Object { $_.Thumbprint -eq $cert.Thumbprint } | Select-Object -First 1
+              if (-not $storeCert) { throw 'The new signing certificate is not present in the current-user My store' }
+              Export-Certificate -Cert $cert -FilePath $publicCert -Type CERT
+              Write-Host ("::notice title=Signing certificate::ephemeral SHA1=" + $cert.Thumbprint)
+              & $signtoolPath sign /s My /sha1 $cert.Thumbprint /fd SHA256 $package *> $signingLog
+              $signExit = $LASTEXITCODE
+            }
             Get-Content -LiteralPath $signingLog | ForEach-Object { Write-Host $_ }
             if ($signExit -ne 0) {
               throw "signtool signing failed (exit $signExit): $(Get-Content -LiteralPath $signingLog -Raw)"
@@ -441,7 +467,7 @@ jobs:
             $signature = Get-AuthenticodeSignature -LiteralPath $package
             if ($null -eq $signature.SignerCertificate -or
                 $signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
-              throw 'The MSIX signer does not match the ephemeral certificate'
+              throw 'The MSIX signer does not match the signing certificate'
             }
             $statusMessage = ([string]$signature.StatusMessage).ToLowerInvariant()
             $expectedUntrustedRoot = $signature.Status -eq 'NotTrusted' -or

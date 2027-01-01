@@ -735,8 +735,35 @@ static LONG WINAPI vm_commit_veh(EXCEPTION_POINTERS* ep)
 static bool alloc_guest_vm(void)
 {
 #if defined(_WIN32) && defined(PS3RECOMP_UWP)
-    vm_base = (uint8_t*)VirtualAllocFromApp(nullptr, VM_SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    vm_base = nullptr;
+    for (int attempt = 0; attempt < 8 && !vm_base; ++attempt) {
+        uint8_t* probe = (uint8_t*)VirtualAllocFromApp(
+            nullptr, (SIZE_T)(VM_SIZE * 2), MEM_RESERVE, PAGE_NOACCESS);
+        if (!probe) break;
+        uint8_t* aligned = (uint8_t*)(((uintptr_t)probe + (uintptr_t)VM_SIZE - 1u)
+                                      & ~((uintptr_t)VM_SIZE - 1u));
+        VirtualFree(probe, 0, MEM_RELEASE);
+        vm_base = (uint8_t*)VirtualAllocFromApp(
+            aligned, (SIZE_T)VM_SIZE, MEM_RESERVE, PAGE_NOACCESS);
+    }
+    if (!vm_base) {
+        vm_base = (uint8_t*)VirtualAllocFromApp(
+            nullptr, (SIZE_T)VM_SIZE, MEM_RESERVE, PAGE_NOACCESS);
+    }
     ppu_vm_size = 0;
+    if (!vm_base) return false;
+    if (vm_uwp_commit_boot_regions() != 0) {
+        VirtualFree(vm_base, 0, MEM_RELEASE);
+        vm_base = nullptr;
+        return false;
+    }
+    const uint64_t startup_mib =
+        ((uint64_t)(VM_MAIN_MEM_BASE + VM_MAIN_MEM_SIZE) + VM_RSX_LOCAL_SIZE +
+         VM_STACK_REGION + VM_PPU_TLS_SIZE + (8ull * VM_SPU_WINDOW_SIZE) +
+         VM_HLE_INJECT_SIZE) >> 20;
+    printf("[vm] UWP reserved 4 GiB at %p (startup commit ~%llu MiB; on-demand vm_commit)\n",
+           (void*)vm_base, (unsigned long long)startup_mib);
+    fflush(stdout);
 #elif defined(_WIN32)
     AddVectoredExceptionHandler(1, vm_commit_veh);
     /* MEM_WRITE_WATCH: the D3D12 backend's texture cache asks the OS which

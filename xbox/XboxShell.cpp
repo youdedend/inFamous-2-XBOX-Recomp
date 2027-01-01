@@ -24,6 +24,8 @@
 #include <windows.h>
 #include <fileapifromapp.h>
 
+#include "../ps3recomp/runtime/ppu/ppu_iso.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -157,6 +159,77 @@ std::string ReadTitleId(std::wstring const& path) {
     std::vector<uint8_t> bytes;
     if (!ReadBytes(path, bytes, 1024 * 1024)) return {};
     return xbox::if2::If2ParseTitleId(bytes.data(), bytes.size());
+}
+
+std::string ReadIsoTitleId(std::string const& isoPath) {
+    ppu_iso iso;
+    std::memset(&iso, 0, sizeof iso);
+    std::string id;
+    if (ppu_iso_open_file(&iso, isoPath.c_str(), nullptr) == 0) {
+        const ppu_iso_entry* e = ppu_iso_find(&iso, "/PS3_GAME/PARAM.SFO");
+        if (e && e->size > 0 && e->size <= 1024 * 1024) {
+            std::vector<uint8_t> buf((size_t)e->size);
+            const int64_t n = ppu_iso_read(&iso, e, 0, buf.data(), (size_t)e->size);
+            if (n > 0) id = xbox::if2::If2ParseTitleId(buf.data(), (size_t)n);
+        }
+    }
+    ppu_iso_close(&iso);
+    return id;
+}
+
+bool HasValidPpu64ElfMagic(std::string const& path) {
+    if (path.empty()) return false;
+    std::vector<uint8_t> magic;
+    if (!ReadBytes(Widen(path), magic, 20)) return false;
+    return xbox::ui::ClassifyMagic(magic.data(), magic.size()) == xbox::ui::EbootVerdict::ValidElf;
+}
+
+std::string DirnameOf(std::string const& path) {
+    const size_t slash = path.find_last_of("\\/");
+    if (slash == std::string::npos) return {};
+    return xbox::ui::NormalizeFolderPath(path.substr(0, slash));
+}
+
+std::string ResolveLaunchEbootPath(xbox::ui::ScanResult const& scan,
+                                   std::string const& discRoot,
+                                   std::string const& hdd0Root,
+                                   std::string const& localStateRoot) {
+    std::vector<std::string> candidates;
+    auto push = [&](std::string p) {
+        if (!p.empty() && std::find(candidates.begin(), candidates.end(), p) == candidates.end())
+            candidates.push_back(std::move(p));
+    };
+    if (!scan.readyPath.empty() && !xbox::ui::IsIsoFilename(scan.readyPath))
+        push(scan.readyPath);
+    if (!discRoot.empty()) {
+        push(Join(discRoot, "PS3_GAME\\USRDIR\\EBOOT.elf"));
+        push(Join(discRoot, "PS3_GAME\\USRDIR\\EBOOT.ELF"));
+    }
+    if (!hdd0Root.empty()) {
+        if (!scan.titleId.empty()) {
+            push(Join(hdd0Root, "game\\" + scan.titleId + "\\USRDIR\\EBOOT.elf"));
+            push(Join(hdd0Root, "game\\" + scan.titleId + "\\USRDIR\\EBOOT.ELF"));
+        }
+        for (const char* tid : {"BCUS98125", "BCES01143", "BCES01144"}) {
+            push(Join(hdd0Root, std::string("game\\") + tid + "\\USRDIR\\EBOOT.elf"));
+            push(Join(hdd0Root, std::string("game\\") + tid + "\\USRDIR\\EBOOT.ELF"));
+        }
+    }
+    if (!localStateRoot.empty()) {
+        push(Join(localStateRoot, "EBOOT.elf"));
+        push(Join(localStateRoot, "EBOOT.ELF"));
+    }
+    if (!scan.isoPath.empty()) {
+        const std::string isoDir = DirnameOf(scan.isoPath);
+        if (!isoDir.empty()) {
+            push(Join(isoDir, "EBOOT.elf"));
+            push(Join(isoDir, "EBOOT.ELF"));
+        }
+    }
+    for (auto const& c : candidates) {
+        if (HasValidPpu64ElfMagic(c)) return c;
+    }
+    return {};
 }
 
 struct BootLog {
@@ -677,7 +750,16 @@ private:
         for (auto const& entry : entries) {
             if (entry.directory) continue;
             if (!xbox::ui::IsIsoFilename(Narrow(entry.name))) continue;
-            auto candidate = xbox::ui::If2IsoCandidate(Narrow(entry.path));
+            const std::string isoPath = Narrow(entry.path);
+            auto candidate = xbox::ui::If2IsoCandidate(isoPath);
+            if (candidate.verdict != xbox::ui::EbootVerdict::ValidIso) {
+                const std::string isoId = ReadIsoTitleId(isoPath);
+                if (xbox::ui::If2TitleIdSupported(isoId)) {
+                    candidate.titleId = isoId;
+                    candidate.verdict = xbox::ui::EbootVerdict::ValidIso;
+                    candidate.note = "Supported ISO candidate (PARAM.SFO verified)";
+                }
+            }
             candidate.storageRoot = xbox::ui::NormalizeFolderPath(root);
             scan.candidates.push_back(std::move(candidate));
         }
@@ -950,7 +1032,6 @@ private:
             cfg.height = std::max(1u, (uint32_t)std::lround(bounds.Height));
         }
         xbox::ui::ScanResult const& scan = m_ui.scan();
-        cfg.eboot_path = scan.readyPath;
         cfg.disc_root = xbox::ui::NormalizeFolderPath(scan.discRoot);
         cfg.storage_root = xbox::ui::NormalizeFolderPath(
             scan.storageRoot.empty() ? scan.discRoot : scan.storageRoot);
@@ -961,6 +1042,13 @@ private:
         cfg.hdd0_root = Join(writableRoot, "hdd0");
         cfg.hdd1_root = Join(writableRoot, "hdd1");
         cfg.iso_path = scan.isoPath;
+        cfg.eboot_path = ResolveLaunchEbootPath(scan, cfg.disc_root, cfg.hdd0_root, cfg.local_state_root);
+        if (cfg.eboot_path.empty()) {
+            m_ui.SetLaunchError("Decrypted EBOOT.elf not found. Copy EBOOT.elf to PS3_GAME\\USRDIR\\ or LocalState\\EBOOT.elf.");
+            LogLine("Launch: refused because no valid decrypted PPU64 EBOOT.elf was found");
+            return;
+        }
+        Log("Launch: resolved decrypted EBOOT.elf = %s", cfg.eboot_path.c_str());
         try {
             cfg.installed_location = Narrow(
                 winrt::Windows::ApplicationModel::Package::Current().InstalledLocation().Path().c_str());

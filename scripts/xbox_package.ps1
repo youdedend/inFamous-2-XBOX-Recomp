@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory=$true)][string]$BuildDir,
     [string]$OutputDir = [System.IO.Path]::Combine($PSScriptRoot, '..', 'build-uwp', 'package'),
     [string]$RuntimeDllDir = '',
-    [string]$PrxDir = ''
+    [string]$PrxDir = '',
+    [string]$PackageVersion = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -75,6 +76,20 @@ New-Item -ItemType Directory -Path (Join-Path $stage 'Assets') -Force | Out-Null
 Copy-Item $exe.FullName (Join-Path $stage 'InFamous2Recomp.exe')
 # makeappx requires this exact filename in the package root.
 Copy-Item $manifest (Join-Path $stage 'AppxManifest.xml')
+$stagedManifest = Join-Path $stage 'AppxManifest.xml'
+if ($PackageVersion) {
+    if ($PackageVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+        throw "Invalid PackageVersion format (expected Major.Minor.Build.Revision): $PackageVersion"
+    }
+    [xml]$xml = Get-Content -LiteralPath $stagedManifest -Raw -Encoding UTF8
+    $ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+    $ns.AddNamespace('m', $xml.DocumentElement.NamespaceURI)
+    $identityNode = $xml.SelectSingleNode('/m:Package/m:Identity', $ns)
+    if (-not $identityNode) { throw 'Staged AppxManifest.xml is missing <Identity>' }
+    $identityNode.SetAttribute('Version', $PackageVersion)
+    $xml.Save($stagedManifest)
+    Write-Host "Staged AppxManifest.xml Identity Version=$PackageVersion"
+}
 # Do not package local Python cache files; retain licenses and provenance.
 Get-ChildItem $assets -Force |
     Where-Object { $_.Name -ne '__pycache__' -and $_.Extension -ne '.pyc' } |
