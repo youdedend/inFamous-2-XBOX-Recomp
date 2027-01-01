@@ -241,37 +241,65 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $packageDir = Join-Path $PWD 'build-uwp/package'
           $package = Join-Path $packageDir 'InFamous2Xbox.msix'
-          if (-not (Test-Path $package)) { throw "Packaged MSIX not found: $package" }
           $signingDir = Join-Path $env:RUNNER_TEMP 'if2-signing'
-          if (Test-Path $signingDir) { Remove-Item -Recurse -Force $signingDir }
-          New-Item -ItemType Directory -Path $signingDir -Force | Out-Null
-          $cert = New-SelfSignedCertificate `
-            -Subject 'CN=InFamous2Xbox' `
-            -Type CodeSigningCert `
-            -CertStoreLocation 'Cert:\CurrentUser\My' `
-            -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
-            -KeyUsage DigitalSignature `
-            -NotAfter ((Get-Date).AddYears(1))
-          if ($cert.Subject -ne 'CN=InFamous2Xbox') { throw 'Unexpected signing certificate subject' }
-          $publicCert = Join-Path $packageDir 'InFamous2Xbox.cer'
-          Export-Certificate -Cert $cert -FilePath $publicCert -Type CERT
-          $signtool = Get-Command signtool.exe -CommandType Application -ErrorAction SilentlyContinue
-          if (-not $signtool) { throw 'signtool.exe was not found' }
-          $signtoolPath = $signtool.Source
-          & $signtoolPath sign /s My /n $cert.Subject /fd SHA256 /d 'inFAMOUS 2 Xbox dry-run' $package
-          $signExit = $LASTEXITCODE
-          if ($signExit -ne 0) { throw "signtool signing failed (exit $signExit)" }
-          & $signtoolPath verify /v $package
-          $verifyExit = $LASTEXITCODE
-          if ($verifyExit -ne 0) { throw "signtool verification failed (exit $verifyExit)" }
-          $msixHash = (Get-FileHash $package -Algorithm SHA256).Hash.ToLowerInvariant()
-          $cerHash = (Get-FileHash $publicCert -Algorithm SHA256).Hash.ToLowerInvariant()
-          $hashFile = Join-Path $packageDir 'InFamous2Xbox.sha256'
-          @(
-            "$msixHash  InFamous2Xbox.msix"
-            "$cerHash  InFamous2Xbox.cer"
-          ) | Set-Content -LiteralPath $hashFile -Encoding ascii
-          Get-Content -LiteralPath $hashFile
+          $signingLog = Join-Path $signingDir 'signtool.log'
+          try {
+            if (-not (Test-Path $package)) { throw "Packaged MSIX not found: $package" }
+            if (Test-Path $signingDir) { Remove-Item -Recurse -Force $signingDir }
+            New-Item -ItemType Directory -Path $signingDir -Force | Out-Null
+            $cert = New-SelfSignedCertificate `
+              -Subject 'CN=InFamous2Xbox' `
+              -Type CodeSigningCert `
+              -CertStoreLocation 'Cert:\CurrentUser\My' `
+              -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
+              -KeyUsage DigitalSignature `
+              -NotAfter ((Get-Date).AddYears(1))
+            if ($cert.Subject -ne 'CN=InFamous2Xbox') { throw 'Unexpected signing certificate subject' }
+            $publicCert = Join-Path $packageDir 'InFamous2Xbox.cer'
+            Export-Certificate -Cert $cert -FilePath $publicCert -Type CERT
+            $signtool = Get-Command signtool.exe -CommandType Application -ErrorAction SilentlyContinue
+            if (-not $signtool) {
+              $sdkRoots = @($env:WindowsSdkDir, 'C:\Program Files (x86)\Windows Kits\10') |
+                Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique
+              $signtoolFile = $null
+              foreach ($sdkRoot in $sdkRoots) {
+                $signtoolFile = Get-ChildItem (Join-Path $sdkRoot 'bin') -Recurse -File `
+                  -Filter signtool.exe -ErrorAction SilentlyContinue |
+                  Where-Object { $_.FullName -like '*x64*' } |
+                  Sort-Object FullName -Descending | Select-Object -First 1
+                if ($signtoolFile) { break }
+              }
+              if ($signtoolFile) { $signtool = Get-Command $signtoolFile.FullName }
+            }
+            if (-not $signtool) { throw 'signtool.exe was not found in PATH or the x64 Windows SDK' }
+            $signtoolPath = $signtool.Source
+            & $signtoolPath sign /s My /n $cert.Subject /fd SHA256 /d 'inFAMOUS 2 Xbox dry-run' $package *> $signingLog
+            $signExit = $LASTEXITCODE
+            Get-Content -LiteralPath $signingLog | ForEach-Object { Write-Host $_ }
+            if ($signExit -ne 0) {
+              throw "signtool signing failed (exit $signExit): $(Get-Content -LiteralPath $signingLog -Raw)"
+            }
+            & $signtoolPath verify /v $package *> $signingLog
+            $verifyExit = $LASTEXITCODE
+            Get-Content -LiteralPath $signingLog | ForEach-Object { Write-Host $_ }
+            if ($verifyExit -ne 0) {
+              throw "signtool verification failed (exit $verifyExit): $(Get-Content -LiteralPath $signingLog -Raw)"
+            }
+            $msixHash = (Get-FileHash $package -Algorithm SHA256).Hash.ToLowerInvariant()
+            $cerHash = (Get-FileHash $publicCert -Algorithm SHA256).Hash.ToLowerInvariant()
+            $hashFile = Join-Path $packageDir 'InFamous2Xbox.sha256'
+            @(
+              "$msixHash  InFamous2Xbox.msix"
+              "$cerHash  InFamous2Xbox.cer"
+            ) | Set-Content -LiteralPath $hashFile -Encoding ascii
+            Get-Content -LiteralPath $hashFile
+          } catch {
+            $details = $_.Exception.ToString()
+            if (Test-Path $signingLog) { $details += "`n" + (Get-Content -LiteralPath $signingLog -Raw) }
+            $details = $details.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Host ("::error title=UWP signing::" + $details)
+            throw
+          }
 
       - name: Upload signed dry-run artifacts
         uses: actions/upload-artifact@v4
