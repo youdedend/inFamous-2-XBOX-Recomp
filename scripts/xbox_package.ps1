@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory=$true)][string]$BuildDir,
     [string]$OutputDir = [System.IO.Path]::Combine($PSScriptRoot, '..', 'build-uwp', 'package'),
-    [string]$RuntimeDllDir = ''
+    [string]$RuntimeDllDir = '',
+    [string]$PrxDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -84,6 +85,17 @@ foreach ($name in $required) {
 # D3DCompile is a runtime dependency of the video backend; stage the SDK
 # redistributable rather than relying on a developer machine's installation.
 Copy-Item $d3dCompilerDll (Join-Path $stage 'd3dcompiler_47.dll')
+
+if ($PrxDir) {
+    $prxSrc = Join-Path ([System.IO.Path]::GetFullPath($PrxDir)) 'libsre.linked.bin'
+    if (-not (Test-Path $prxSrc)) {
+        throw "Required PRX image missing from PrxDir: $prxSrc"
+    }
+    $prxDstDir = Join-Path $stage 'prx'
+    New-Item -ItemType Directory -Path $prxDstDir -Force | Out-Null
+    Copy-Item $prxSrc (Join-Path $prxDstDir 'libsre.linked.bin')
+    Write-Host "Staged PRX image: prx/libsre.linked.bin"
+}
 
 $package = Join-Path $out 'InFamous2Xbox.msix'
 & $makeappxPath pack /d $stage /p $package /o

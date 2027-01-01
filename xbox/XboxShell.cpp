@@ -42,7 +42,7 @@
 #include <utility>
 #include <vector>
 
-#include "dryrun_guest.h"
+#include "guest_runner.h"
 #include "if2_boot_log.h"
 #include "if2_graphics.h"
 #include "if2_gamepad_bridge.h"
@@ -376,6 +376,14 @@ struct XboxShell : winrt::implements<XboxShell, IFrameworkViewSource, IFramework
                 if (m_window) m_window.Dispatcher().ProcessEvents(
                     winrt::Windows::UI::Core::CoreProcessEventsOption::ProcessAllIfPresent);
                 if (m_suspended.load()) { Sleep(50); continue; }
+                if (m_guestRunning.load()) {
+                    // One-way handoff: guest owns CoreWindow swapchain. Keep
+                    // pumping CoreWindow events and feeding Windows::Gaming::Input
+                    // into pad_uwp until the user closes the app via Xbox Guide.
+                    (void)if2_uwp_poll_gamepads((float)m_ui.settings().deadzone);
+                    Sleep(4);
+                    continue;
+                }
                 ApplyMemoryLimit();
 
                 if (!m_graphicsReady.load() || !m_overlay.Ready()) {
@@ -880,44 +888,94 @@ private:
 
     void RunDryRun() {
         if (m_ui.status() != xbox::ui::GameStatus::Ready) {
-            m_ui.SetLaunchError("Dry-run requires a supported SFO, ELF, or ISO candidate");
-            LogLine("Dry-run: refused without a supported game candidate");
+            m_ui.SetLaunchError("Launch requires a supported SFO, ELF, or ISO candidate");
+            LogLine("Launch: refused without a supported game candidate");
             return;
         }
-        // Round 1 is a host/dry-run, not a game launch.  The environment switch
-        // makes the intended mode explicit and prevents an accidental real boot.
-        const char* mode = std::getenv("IF2_UWP_DRYRUN");
-        if (!mode || std::strcmp(mode, "1") != 0) {
-            m_ui.SetLaunchError("Dry-run requires IF2_UWP_DRYRUN=1; guest runtime is not linked in Round 1");
-            LogLine("Dry-run: refused without IF2_UWP_DRYRUN=1");
+        if (!if2_guest_is_full_lift()) {
+            // Round 1 is a host/dry-run, not a game launch.  The environment switch
+            // makes the intended mode explicit and prevents an accidental real boot.
+            const char* mode = std::getenv("IF2_UWP_DRYRUN");
+            if (!mode || std::strcmp(mode, "1") != 0) {
+                m_ui.SetLaunchError("Dry-run requires IF2_UWP_DRYRUN=1; guest runtime is not linked in Round 1");
+                LogLine("Dry-run: refused without IF2_UWP_DRYRUN=1");
+                return;
+            }
+            if (!PublishVfsRoots()) {
+                m_ui.SetLaunchError("Dry-run could not validate and publish the selected VFS/HDD roots");
+                LogLine("Dry-run: refused because storage roots were not published");
+                return;
+            }
+            LogLine("Dry-run: checking AppContainer shell; no PS3 guest code is linked");
+            If2GuestLaunchConfig cfg{};
+            std::string error;
+            const int result = if2_guest_launch(cfg, error);
+            const uint64_t lifted = if2_guest_lifted_count();
+            if (result == 0 && lifted == 0) {
+                m_ui.SetDryRunResult(true);
+                LogLine("Dry-run: PASS (shell only; guest not executed; lifted functions=0)");
+            } else {
+                m_ui.SetLaunchError(error.empty() ? "Dry-run stub failed; see if2_boot.log" : error);
+                Log("Dry-run: FAIL result=%d lifted=%llu", result, (unsigned long long)lifted);
+            }
             return;
         }
+
+        // Full-lift one-way CoreWindow handoff.
         if (!PublishVfsRoots()) {
-            m_ui.SetLaunchError("Dry-run could not validate and publish the selected VFS/HDD roots");
-            LogLine("Dry-run: refused because storage roots were not published");
+            m_ui.SetLaunchError("Launch could not validate and publish the selected VFS/HDD roots");
+            LogLine("Launch: refused because storage roots were not published");
             return;
         }
-        LogLine("Dry-run: checking AppContainer shell; no PS3 guest code is linked");
-        const int result = if2_dryrun_guest_main();
-        const uint64_t lifted = if2_guest_lifted_function_count();
-        if (result == 0 && lifted == 0) {
-            m_ui.SetDryRunResult(true);
-            LogLine("Dry-run: PASS (shell only; guest not executed; lifted functions=0)");
-        } else {
-            m_ui.SetLaunchError("Dry-run stub failed; see if2_boot.log");
-            Log("Dry-run: FAIL result=%d lifted=%llu", result, (unsigned long long)lifted);
+
+        If2GuestLaunchConfig cfg{};
+        cfg.core_window = winrt::get_unknown(m_window);
+        if (m_window) {
+            const auto bounds = m_window.Bounds();
+            cfg.width = std::max(1u, (uint32_t)std::lround(bounds.Width));
+            cfg.height = std::max(1u, (uint32_t)std::lround(bounds.Height));
+        }
+        xbox::ui::ScanResult const& scan = m_ui.scan();
+        cfg.eboot_path = scan.readyPath;
+        cfg.disc_root = xbox::ui::NormalizeFolderPath(scan.discRoot);
+        cfg.storage_root = xbox::ui::NormalizeFolderPath(
+            scan.storageRoot.empty() ? scan.discRoot : scan.storageRoot);
+        cfg.hdd0_root = Join(cfg.storage_root, "hdd0");
+        cfg.hdd1_root = Join(cfg.storage_root, "hdd1");
+        cfg.iso_path = scan.isoPath;
+        cfg.local_state_root = Narrow(m_localRoot);
+        try {
+            cfg.installed_location = Narrow(
+                winrt::Windows::ApplicationModel::Package::Current().InstalledLocation().Path().c_str());
+        } catch (...) {}
+
+        LogLine("Launch: releasing launcher D3D12 swapchain for one-way guest handoff");
+        m_graphicsReady.store(false);
+        m_overlay.Shutdown();
+        m_graphics.Shutdown();
+        m_guestRunning.store(true);
+
+        std::string error;
+        const int result = if2_guest_launch(cfg, error);
+        if (result != 0) {
+            Log("Launch: guest handoff failed (%d): %s", result, error.c_str());
+            m_guestRunning.store(false);
+            InitializeGraphics();
+            m_ui.SetLaunchError(error.empty() ? "Guest launch failed; see if2_boot.log" : error);
         }
     }
 
     void OnSuspending(SuspendingEventArgs const& args) {
         auto deferral = args.SuspendingOperation().GetDeferral();
         try {
-            LogLine("PLM: suspending; releasing UI presentation within the deferral");
+            LogLine("PLM: suspending; releasing presentation within the deferral");
             m_suspended.store(true);
             cellAudio_host_suspend();
-            m_graphicsReady.store(false);
-            m_overlay.Shutdown();
-            m_graphics.Shutdown();
+            if (!m_guestRunning.load()) {
+                m_graphicsReady.store(false);
+                m_overlay.Shutdown();
+                m_graphics.Shutdown();
+            }
             StopTelemetry();
         } catch (...) {
             LogLine("PLM: cleanup failed during suspension");
@@ -926,10 +984,12 @@ private:
     }
 
     void OnResuming() {
-        LogLine("PLM: resuming; recreating UI-only graphics (no guest was running)");
-        try { InitializeGraphics(); }
-        catch (std::exception const& e) { Log("PLM: graphics resume failed: %s", e.what()); }
-        catch (...) { LogLine("PLM: graphics resume failed"); }
+        LogLine("PLM: resuming");
+        if (!m_guestRunning.load()) {
+            try { InitializeGraphics(); }
+            catch (std::exception const& e) { Log("PLM: graphics resume failed: %s", e.what()); }
+            catch (...) { LogLine("PLM: graphics resume failed"); }
+        }
         StartTelemetry();
         m_suspended.store(false);
         cellAudio_host_resume();
@@ -943,6 +1003,7 @@ private:
     std::wstring m_localRoot;
     std::string m_if2Text;
     std::atomic<bool> m_quit{false};
+    std::atomic<bool> m_guestRunning{false};
     std::atomic<bool> m_graphicsReady{false};
     std::atomic<bool> m_suspended{false};
     std::atomic<bool> m_telemetryStop{false};

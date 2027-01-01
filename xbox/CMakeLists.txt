@@ -199,6 +199,7 @@ target_link_libraries(if2_uwp_video_and_src PRIVATE WindowsApp)
 
 # Public dry-run source set.  ppu_recomp_stub.c supplies only an empty function
 # table; it does not provide a PS3 executor or any title-specific hook.
+if(NOT IF2_UWP_FULL_LIFT)
 add_executable(InFamous2Recomp WIN32
     XboxShell.cpp
     if2_graphics.cpp
@@ -230,6 +231,178 @@ target_link_options(InFamous2Recomp PRIVATE "/NODEFAULTLIB:kernel32.lib")
 set_target_properties(InFamous2Recomp PROPERTIES
     OUTPUT_NAME "InFamous2Recomp"
     WIN32_EXECUTABLE TRUE)
+
+# Real full-runtime UWP link & PE audit gate (NOT packaged into dry-run MSIX).
+if(PS3RECOMP_UWP)
+    add_executable(if2_uwp_runtime_link_check WIN32
+        XboxShell.cpp
+        if2_graphics.cpp
+        if2_gamepad_bridge.cpp
+        pad_uwp.c
+        ui/ui_d3d12.cpp
+        uwp_fs.c
+        boot_log.c
+        full_lift_guest.cpp
+        uwp_runtime_stubs.c
+        ppu_recomp_stub.c
+        link_check_main_stub.c)
+    add_dependencies(if2_uwp_runtime_link_check if2_cppwinrt_headers)
+    target_include_directories(if2_uwp_runtime_link_check PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/uwp_include"
+        "${_if2_ps3recomp}/include"
+        "${_if2_cppwinrt_out}"
+        "${_if2_sdk_root}/Include/${_if2_sdk_version}/cppwinrt"
+        "${_if2_sdk_root}/Include/${_if2_sdk_version}/winrt")
+    target_compile_definitions(if2_uwp_runtime_link_check PRIVATE
+        PS3RECOMP_UWP UNICODE _UNICODE
+        _CRT_SECURE_NO_WARNINGS _CRT_SECURE_NO_DEPRECATE)
+    target_compile_options(if2_uwp_runtime_link_check PRIVATE
+        /W4 /EHsc /permissive- /arch:AVX2 /clang:-ffp-contract=off)
+    target_link_directories(if2_uwp_runtime_link_check BEFORE PRIVATE "${IF2_VC_STORE_LIBDIR}")
+    target_link_libraries(if2_uwp_runtime_link_check PRIVATE
+        ps3recomp_runtime
+        WindowsApp OneCore d3d12 dxgi d3d11 d2d1 dwrite windowscodecs d3dcompiler xaudio2 dxguid)
+    target_link_options(if2_uwp_runtime_link_check PRIVATE "/NODEFAULTLIB:kernel32.lib")
+    set_target_properties(if2_uwp_runtime_link_check PROPERTIES
+        OUTPUT_NAME "if2_uwp_runtime_link_check"
+        WIN32_EXECUTABLE TRUE)
+endif()
+else()
+    # Full-lift Xbox UWP AppContainer executable (IF2_UWP_FULL_LIFT=ON).
+    set(_if2_root "${CMAKE_CURRENT_SOURCE_DIR}/..")
+    set(_if2_recomp_dir "${_if2_root}/generated/ppu")
+    if(NOT EXISTS "${_if2_recomp_dir}/ppu_recomp.h")
+        message(FATAL_ERROR "IF2_UWP_FULL_LIFT=ON requires ${_if2_recomp_dir}/ppu_recomp.h")
+    endif()
+    file(GLOB _if2_ppu_sources CONFIGURE_DEPENDS
+        "${_if2_recomp_dir}/*.c"
+        "${_if2_recomp_dir}/*.cpp")
+    if(NOT _if2_ppu_sources)
+        message(FATAL_ERROR "IF2_UWP_FULL_LIFT=ON requires lifted sources in ${_if2_recomp_dir}")
+    endif()
+
+    # HLE NID -> handler table
+    if(EXISTS "${_if2_recomp_dir}/ppu_hle_nids.cpp")
+        set(_if2_hle_nids "${_if2_recomp_dir}/ppu_hle_nids.cpp")
+    else()
+        find_package(Python3 COMPONENTS Interpreter REQUIRED)
+        set(_if2_hle_nids "${CMAKE_CURRENT_BINARY_DIR}/ppu_hle_nids.cpp")
+        add_custom_command(
+            OUTPUT "${_if2_hle_nids}"
+            COMMAND "${Python3_EXECUTABLE}"
+                    "${_if2_ps3recomp}/tools/gen_hle_nids.py"
+                    --out "${_if2_hle_nids}" --all
+            DEPENDS "${_if2_ps3recomp}/tools/gen_hle_nids.py"
+                    "${_if2_ps3recomp}/tools/nid_database.py"
+            COMMENT "Generating HLE NID -> handler table for UWP full-lift")
+    endif()
+
+    # PPU boot scaffold
+    set(_if2_scaffold
+        "${_if2_ps3recomp}/runtime/ppu/ppu_loader.cpp"
+        "${_if2_ps3recomp}/runtime/ppu/ppu_hle.cpp"
+        "${_if2_ps3recomp}/runtime/ppu/ppu_fs.cpp"
+        "${_if2_ps3recomp}/runtime/ppu/ppu_sysprx.cpp"
+        "${_if2_ps3recomp}/runtime/ppu/ppu_resume.cpp"
+        "${_if2_ps3recomp}/runtime/ppu/ppu_selfresume.cpp")
+
+    # Title sources (excluding app.rc and if2_pgo.cpp)
+    file(GLOB _if2_game_sources CONFIGURE_DEPENDS
+        "${_if2_root}/src/*.cpp"
+        "${_if2_root}/src/*.c")
+    list(FILTER _if2_game_sources EXCLUDE REGEX "/(app\\.rc|if2_pgo\\.cpp)$")
+
+    # Lifted SPU images + SPURS jobs + JobChain + policy modules + libsre PRX
+    set(_if2_spu_all "")
+    file(GLOB _if2_spu_game CONFIGURE_DEPENDS
+        "${_if2_root}/generated/spu/*/spu_recomp.c"
+        "${_if2_root}/generated/spu/spu_workloads.c"
+        "${_if2_root}/generated/spu/jobmods_register.c"
+        "${_if2_root}/generated/spu/taskset_policy_bytes.c"
+        "${_if2_root}/generated/prx/spu_lifted/*/spu_recomp.c"
+        "${_if2_root}/generated/prx/spu_lifted/spu_workloads.c"
+        "${_if2_root}/generated/spu_pm/*/spu_recomp.c"
+        "${_if2_root}/generated/spu_pm/spu_pm_register.c"
+        "${_if2_root}/generated/spu_jobs/*/spu_recomp.c"
+        "${_if2_root}/generated/spu_jobs/jobmods_register.c"
+        "${_if2_root}/generated/spu_jobchain/*/spu_recomp.c"
+        "${_if2_root}/generated/spu_jobchain/jobchain_register.c")
+    if(_if2_spu_game)
+        list(APPEND _if2_spu_all ${_if2_spu_game} "${_if2_ps3recomp}/runtime/spu/spu_dispatch_mt.c")
+    endif()
+
+    set(_if2_prx_dir "${_if2_root}/generated/prx")
+    set(_if2_prx_sources "")
+    set(_if2_libsre_lifted "")
+    if(EXISTS "${_if2_prx_dir}/libsre_ns/libsre_exports.c" AND EXISTS "${_if2_prx_dir}/libsre.linked.bin")
+        file(GLOB _if2_libsre_lifted CONFIGURE_DEPENDS "${_if2_prx_dir}/libsre_ns/ppu_recomp_*.cpp")
+        list(APPEND _if2_prx_sources ${_if2_libsre_lifted}
+            "${_if2_prx_dir}/libsre_ns/libsre_exports.c"
+            "${_if2_ps3recomp}/runtime/prx/prx_loader.c")
+    endif()
+
+    add_executable(InFamous2Recomp WIN32
+        XboxShell.cpp
+        if2_graphics.cpp
+        if2_gamepad_bridge.cpp
+        pad_uwp.c
+        ui/ui_d3d12.cpp
+        uwp_fs.c
+        boot_log.c
+        full_lift_guest.cpp
+        uwp_runtime_stubs.c
+        ${_if2_game_sources}
+        ${_if2_scaffold}
+        ${_if2_hle_nids}
+        ${_if2_ppu_sources}
+        ${_if2_spu_all}
+        ${_if2_prx_sources})
+    add_dependencies(InFamous2Recomp if2_cppwinrt_headers)
+    target_include_directories(InFamous2Recomp PRIVATE
+        "${_if2_recomp_dir}"
+        "${_if2_root}/generated"
+        "${_if2_root}/src"
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/uwp_include"
+        "${_if2_ps3recomp}/include"
+        "${_if2_ps3recomp}/runtime/ppu"
+        "${_if2_ps3recomp}/runtime/spu"
+        "${_if2_ps3recomp}/runtime/memory"
+        "${_if2_ps3recomp}/runtime/syscalls"
+        "${_if2_ps3recomp}/runtime/platform"
+        "${_if2_ps3recomp}/runtime/prx"
+        "${_if2_ps3recomp}/libs/video"
+        "${_if2_cppwinrt_out}"
+        "${_if2_sdk_root}/Include/${_if2_sdk_version}/cppwinrt"
+        "${_if2_sdk_root}/Include/${_if2_sdk_version}/winrt")
+    target_compile_definitions(InFamous2Recomp PRIVATE
+        PS3RECOMP_UWP UNICODE _UNICODE
+        _CRT_SECURE_NO_WARNINGS _CRT_SECURE_NO_DEPRECATE)
+    if(_if2_prx_sources)
+        target_compile_definitions(InFamous2Recomp PRIVATE IF2_HAVE_LIBSRE=1)
+    endif()
+    target_compile_options(InFamous2Recomp PRIVATE
+        /EHsc /arch:AVX2 /clang:-ffp-contract=off)
+    set_source_files_properties(${_if2_ppu_sources} ${_if2_libsre_lifted} PROPERTIES
+        COMPILE_OPTIONS "/w;/bigobj;/arch:AVX2;/clang:-ffp-contract=off")
+    if(_if2_spu_all)
+        set_source_files_properties(${_if2_spu_all} PROPERTIES
+            INCLUDE_DIRECTORIES "${_if2_ps3recomp}/runtime/spu"
+            COMPILE_DEFINITIONS SPU_USE_DISPATCH_MT
+            COMPILE_OPTIONS "/w;/O2;/bigobj;/arch:AVX2;/clang:-ffp-contract=off")
+        ps3recomp_apply_spu_isa(${_if2_spu_all})
+    endif()
+    target_link_directories(InFamous2Recomp BEFORE PRIVATE "${IF2_VC_STORE_LIBDIR}")
+    target_link_libraries(InFamous2Recomp PRIVATE
+        ps3recomp_runtime
+        WindowsApp OneCore d3d12 dxgi d3d11 d2d1 dwrite windowscodecs d3dcompiler xaudio2 dxguid)
+    target_link_options(InFamous2Recomp PRIVATE "/NODEFAULTLIB:kernel32.lib")
+    set_target_properties(InFamous2Recomp PROPERTIES
+        OUTPUT_NAME "InFamous2Recomp"
+        WIN32_EXECUTABLE TRUE
+        LINKER_LANGUAGE CXX)
+endif()
 
 # The package is assembled by scripts/xbox_package.ps1.  No certificate or
 # private key is present in this repository; signing is a separate Dev Mode

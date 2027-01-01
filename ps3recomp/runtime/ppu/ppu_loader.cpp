@@ -34,6 +34,9 @@
 #include "ppu_recomp.h"
 #include "ps3emu/milestone.h"   /* ps3_ms / ps3_msf -- boot milestone log */     /* ppu_context, func decls, ppu_recomp_register */
 #include "../memory/vm.h"   /* vm_commit -- sys_mmapper_search_and_map maps for real */
+#ifdef PS3RECOMP_UWP
+#  include "uwp_fs.h"
+#endif
 #include "../platform/win32_compat.h"      /* Win32 types, interlocked ops, Sleep/QPC on POSIX */
 #include "../platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
 #include "../savestate/ss_core.h"   /* save-state safepoint S1, census hooks, main's root (P0) */
@@ -3967,6 +3970,14 @@ extern "C" uint32_t ppu_load_elf(const char* path)
                     i, (unsigned long long)p_vaddr, (unsigned long long)p_memsz, ppu_vm_size);
             continue;
         }
+#ifdef PS3RECOMP_UWP
+        if (vm_commit((uint32_t)p_vaddr, (uint32_t)p_memsz) != CELL_OK) {
+            fprintf(stderr, "[ppu] segment %u vm_commit 0x%08X+0x%X failed\n",
+                    i, (uint32_t)p_vaddr, (uint32_t)p_memsz);
+            free(file);
+            return 0;
+        }
+#endif
         memcpy(vm_base + (uint32_t)p_vaddr, file + p_offset, (size_t)p_filesz);
         if (p_memsz > p_filesz)
             memset(vm_base + (uint32_t)p_vaddr + (uint32_t)p_filesz, 0, (size_t)(p_memsz - p_filesz));
