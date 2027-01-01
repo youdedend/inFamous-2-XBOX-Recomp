@@ -32,6 +32,15 @@ def test_mode_resolution() -> None:
            "auto full prefix with GH_TOKEN -> full")
 
 
+def test_source_resolution() -> None:
+    _check(prep.resolve_source("private-release", True, True) == "url",
+           "both URL secrets present -> auto-select url")
+    _check(prep.resolve_source("private-release", True, False) == "private-release",
+           "only one URL secret -> keep requested source")
+    _check(prep.resolve_source("url", False, False) == "url",
+           "explicit url -> url")
+
+
 def test_elf_magic_validation() -> None:
     valid = b"\x7fELF\x02\x02" + b"\x00" * 58
     prep.validate_ps3_elf_magic(valid, "valid")
@@ -49,6 +58,13 @@ def test_elf_magic_validation() -> None:
         _check(failed, f"expected ValueError for {desc}")
 
 
+def test_stage_paths() -> None:
+    _check(prep.eboot_stage_relpath(prep.EBOOT_100_SIZE) == Path("game/disc/PS3_GAME/USRDIR/EBOOT.elf"),
+           "1.00 disc EBOOT staging path")
+    _check(prep.eboot_stage_relpath(prep.EBOOT_104_SIZE) == Path("game/hdd0/game/BCUS98125/USRDIR/EBOOT.elf"),
+           "1.04 update EBOOT staging path")
+
+
 def test_stage_inputs() -> None:
     valid = b"\x7fELF\x02\x02" + b"\x00" * 58
     with tempfile.TemporaryDirectory() as td:
@@ -59,17 +75,21 @@ def test_stage_inputs() -> None:
         libsre_src.write_bytes(valid)
 
         eboot_dst, libsre_dst, inputs_json = prep.stage_inputs(tmp, eboot_src, libsre_src)
-        _check(eboot_dst == tmp / "game/hdd0/game/BCUS98125/USRDIR/EBOOT.elf", "eboot path")
+        _check(eboot_dst == tmp / "game/disc/PS3_GAME/USRDIR/EBOOT.elf", "eboot path")
         _check(libsre_dst == tmp / "game/firmware/libsre.prx", "libsre path")
         _check(eboot_dst.is_file() and libsre_dst.is_file(), "staged files exist")
         data = json.loads(inputs_json.read_text(encoding="utf-8"))
-        _check(data["eboot"] == "game/hdd0/game/BCUS98125/USRDIR/EBOOT.elf", "inputs.json eboot")
+        _check(data["eboot"] == "game/disc/PS3_GAME/USRDIR/EBOOT.elf", "inputs.json eboot")
         _check(data["libsre"] == "game/firmware/libsre.prx", "inputs.json libsre")
+        _check(data["title_id"] == "BCUS98125", "inputs.json title_id")
+        _check(data["edition"] == "North America", "inputs.json edition")
 
 
 def main() -> int:
     test_mode_resolution()
+    test_source_resolution()
     test_elf_magic_validation()
+    test_stage_paths()
     test_stage_inputs()
     print("prepare_if2_recomp host tests passed")
     return 0

@@ -4,8 +4,9 @@
 Modes:
   - dryrun (default): public guest-free AppContainer shell.
   - full: downloads private EBOOT.elf + libsre.prx (never logging secret URLs),
-    validates ELF/PRX magic, stages game/ + analysis/inputs.json, and runs the
-    full lift pipeline with PS3RECOMP=ps3recomp.
+    validates ELF/PRX magic, stages game/ + analysis/inputs.json, installs
+    ps3recomp/requirements.txt, and runs the full lift pipeline with
+    PS3RECOMP=ps3recomp.
 """
 from __future__ import annotations
 
@@ -19,6 +20,8 @@ from pathlib import Path
 
 ELF_MAGIC = b"\x7fELF"
 FULL_COMMIT_PREFIX = "ci-private-full-build:"
+EBOOT_100_SIZE = 10_159_776
+EBOOT_104_SIZE = 10_605_256
 
 
 def resolve_mode(
@@ -42,6 +45,27 @@ def resolve_mode(
         if (has_eboot_url and has_libsre_url) or has_gh_token:
             return "full"
     return "dryrun"
+
+
+def resolve_source(
+    requested: str,
+    has_eboot_url: bool = False,
+    has_libsre_url: bool = False,
+) -> str:
+    """Auto-select 'url' whenever both RECOMP_EBOOT_URL and RECOMP_LIBSRE_URL are set."""
+    if has_eboot_url and has_libsre_url:
+        return "url"
+    req = (requested or "private-release").strip().lower()
+    if req not in ("url", "private-release"):
+        raise ValueError(f"Unsupported recomp_source: {requested!r}")
+    return req
+
+
+def eboot_stage_relpath(size: int) -> Path:
+    """Return the canonical relative staging path for 1.00 disc vs 1.04 update EBOOT."""
+    if size == EBOOT_104_SIZE:
+        return Path("game/hdd0/game/BCUS98125/USRDIR/EBOOT.elf")
+    return Path("game/disc/PS3_GAME/USRDIR/EBOOT.elf")
 
 
 def validate_ps3_elf_magic(data: bytes, label: str = "ELF") -> None:
@@ -92,7 +116,8 @@ def _download_private_release(tag: str, dest_dir: Path, repo: str | None) -> tup
 
 
 def stage_inputs(root: Path, eboot_src: Path, libsre_src: Path) -> tuple[Path, Path, Path]:
-    eboot_dst = root / "game" / "hdd0" / "game" / "BCUS98125" / "USRDIR" / "EBOOT.elf"
+    eboot_size = eboot_src.stat().st_size
+    eboot_dst = root / eboot_stage_relpath(eboot_size)
     libsre_dst = root / "game" / "firmware" / "libsre.prx"
     inputs_json = root / "analysis" / "inputs.json"
 
@@ -111,20 +136,34 @@ def stage_inputs(root: Path, eboot_src: Path, libsre_src: Path) -> tuple[Path, P
     payload = {
         "eboot": str(eboot_dst.relative_to(root)).replace("\\", "/"),
         "libsre": str(libsre_dst.relative_to(root)).replace("\\", "/"),
+        "title_id": "BCUS98125",
+        "edition": "North America",
     }
     inputs_json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return eboot_dst, libsre_dst, inputs_json
 
 
+def install_lift_requirements(root: Path) -> None:
+    req = root / "ps3recomp" / "requirements.txt"
+    if req.is_file():
+        print("[prepare] installing Python lift dependencies from ps3recomp/requirements.txt")
+        subprocess.run(
+            [sys.executable, "-m", "pip", "install", "--quiet", "-r", str(req)],
+            cwd=str(root),
+            check=True,
+        )
+
+
 def run_lift_pipeline(root: Path, libsre_path: Path) -> None:
     env = dict(os.environ)
     env["PS3RECOMP"] = "ps3recomp"
+    libsre_rel = str(libsre_path.relative_to(root)).replace("\\", "/")
     steps = [
         ["bash", "tools/analyze.sh"],
         ["bash", "tools/relift.sh"],
-        ["bash", "tools/lift_libsre.sh", str(libsre_path)],
+        ["bash", "tools/lift_libsre.sh", libsre_rel],
+        [sys.executable, "tools/extract_policy_modules.py"],
         ["bash", "tools/lift_jobs.sh"],
-        [sys.executable, "tools/lift_jobchain.py", "analysis/inputs.json", "--out", "generated/spu_jobchain"],
     ]
     for cmd in steps:
         print(f"[prepare] running: {' '.join(cmd)}")
@@ -166,8 +205,15 @@ def main(argv: list[str] | None = None) -> int:
     if mode == "dryrun":
         return 0
 
+    effective_source = resolve_source(
+        args.source,
+        has_eboot_url=bool(eboot_url),
+        has_libsre_url=bool(libsre_url),
+    )
+    print(f"[prepare] resolved input source: {effective_source}")
+
     dl_dir = root / "build-recomp-inputs"
-    if args.source == "url":
+    if effective_source == "url":
         if not eboot_url or not libsre_url:
             raise RuntimeError("Full mode with source=url requires RECOMP_EBOOT_URL and RECOMP_LIBSRE_URL")
         eboot_src = dl_dir / "EBOOT.elf"
@@ -181,6 +227,7 @@ def main(argv: list[str] | None = None) -> int:
 
     _, libsre_dst, _ = stage_inputs(root, eboot_src, libsre_src)
     if not args.skip_lift:
+        install_lift_requirements(root)
         run_lift_pipeline(root, libsre_dst)
     return 0
 
