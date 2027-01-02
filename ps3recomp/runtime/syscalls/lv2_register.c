@@ -380,8 +380,8 @@ static int hp_auto(int nc, const char** why)
 #ifdef PS3RECOMP_UWP
     if (F >= 4 && F < 6) {
         const char* xbe = getenv("IF2_XBOX_PLACEMENT");
-        if (!xbe || xbe[0] != '0') {
-            *why = "xbox-4c mode 1: frame_clock on highest core, rest on remaining cores";
+        if (xbe && xbe[0] == '1') {
+            *why = "xbox-4c mode 1 (opt-in IF2_XBOX_PLACEMENT=1): frame_clock on highest core, rest on remaining cores";
             return 1;
         }
     }

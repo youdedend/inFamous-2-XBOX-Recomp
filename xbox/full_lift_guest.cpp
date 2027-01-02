@@ -170,10 +170,8 @@ int if2_guest_launch(If2GuestLaunchConfig const& cfg, std::string& error_out) {
     const std::string ebootCopy = cfg.eboot_path;
     try {
         std::thread worker([ebootCopy]() {
-            const char* crit = std::getenv("IF2_CRITICAL_PRIO");
-            if (!crit || std::strcmp(crit, "0") != 0) {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-            }
+            /* Keep PPU main at THREAD_PRIORITY_NORMAL (same as SPU workers) so
+             * it never starves SPU lock holders on 4-core Xbox Series S. */
             std::string arg0 = "InFamous2Recomp";
             std::string arg1 = ebootCopy;
             std::vector<char*> argv;

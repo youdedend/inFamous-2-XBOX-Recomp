@@ -34,7 +34,9 @@
 #endif
 #include "if2_job_images.h"
 
-#ifdef IF2_IMG_jobmod_14e77a6441c8_e6ce0
+#if defined(IF2_IMG_jobmod_2d9aebf5e006_e6ce0)
+#define J201N_IMAGE IF2_IMG_jobmod_2d9aebf5e006_e6ce0
+#elif defined(IF2_IMG_jobmod_14e77a6441c8_e6ce0)
 #define J201N_IMAGE IF2_IMG_jobmod_14e77a6441c8_e6ce0
 #else
 #define J201N_IMAGE IF2_IMG_MISSING

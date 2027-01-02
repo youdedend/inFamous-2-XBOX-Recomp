@@ -66,6 +66,13 @@ def main() -> int:
         txt = Path(rel).read_text(encoding="utf-8")
         assert "spu_registry_replace" in txt, f"{rel} missing spu_registry_replace"
         assert "SPU_RET(ctx);" in txt, f"{rel} missing SPU_RET(ctx) on handled path"
+    assert "IF2_IMG_jobmod_979cbcdc6dd8_e58a0" in Path("src/if2_j217_native.c").read_text(encoding="utf-8")
+    assert "IF2_IMG_jobmod_2d9aebf5e006_e6ce0" in Path("src/if2_j201_native.c").read_text(encoding="utf-8")
+    lift_sh = Path("tools/lift_jobs.sh").read_text(encoding="utf-8")
+    assert "jobmod_979cbcdc6dd8_e58a0:0x46D0,0x6740" in lift_sh
+    assert "jobmod_2d9aebf5e006_e6ce0:0x9D98" in lift_sh
+    lv2_reg = Path("ps3recomp/runtime/syscalls/lv2_register.c").read_text(encoding="utf-8")
+    assert "xbe && xbe[0] == '1'" in lv2_reg, "4-core Xbox placement must default OFF unless IF2_XBOX_PLACEMENT=1"
     with tempfile.TemporaryDirectory() as td:
         cpp = Path(td) / "test_r17.cpp"
         exe = Path(td) / "test_r17"

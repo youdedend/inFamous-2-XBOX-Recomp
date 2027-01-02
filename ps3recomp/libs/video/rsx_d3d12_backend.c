@@ -9227,9 +9227,9 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
               if (c->use_frame == s_d3d.frame_count) {
                   ok = 1;
                   s_tc.st_clean++;
-              } else if (s_static_skip && c->stable_frames >= 4 && c->span >= 16384u &&
+              } else if (s_static_skip && c->stable_frames >= 4 && c->span >= 256u &&
                          s_d3d.frame_count >= c->use_frame &&
-                         (s_d3d.frame_count - c->use_frame) < 16u) {
+                         (s_d3d.frame_count - c->use_frame) < 64u) {
                   ok = 1;
                   s_tc.st_clean++;
               } else {
