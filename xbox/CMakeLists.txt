@@ -152,6 +152,7 @@ target_link_libraries(if2_uwp_adapters PRIVATE WindowsApp xaudio2.lib)
 set(_if2_recomp_generated "${CMAKE_CURRENT_SOURCE_DIR}/../generated/ppu")
 set(_if2_uwp_sources
     "${_if2_ps3recomp}/libs/video/rsx_d3d12_backend.c"
+    "${_if2_ps3recomp}/libs/video/ovl_menu.c"
     "${_if2_ps3recomp}/libs/video/rsx_vp_decompiler.c"
     "${_if2_ps3recomp}/libs/video/rsx_fp_decompiler.c"
     "${_if2_ps3recomp}/libs/video/rsx_commands.c"
