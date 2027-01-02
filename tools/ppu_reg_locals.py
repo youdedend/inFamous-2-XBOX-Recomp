@@ -684,7 +684,9 @@ def main() -> None:
             os.remove(stamp_path)       # a half-written tree must not look finished
         import shutil
         for f in others:
-            shutil.copyfile(f, os.path.join(a.out, os.path.basename(f)))
+            dst_f = os.path.join(a.out, os.path.basename(f))
+            if os.path.abspath(f) != os.path.abspath(dst_f):
+                shutil.copyfile(f, dst_f)
         for f in matched:
             jobs.append((f, os.path.join(a.out, os.path.basename(f))))
     else:
