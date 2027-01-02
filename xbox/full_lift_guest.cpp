@@ -5,6 +5,11 @@
 
 #include "guest_runner.h"
 #include "if2_boot_log.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #include "ppu_recomp.h"
 
 #include <cstdio>
