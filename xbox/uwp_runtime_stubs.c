@@ -25,6 +25,7 @@ int  cellPad_host_window_message(void* hwnd, unsigned msg, uintptr_t wp, intptr_
     (void)hwnd; (void)msg; (void)wp; (void)lp; (void)out;
     return 0;
 }
+int  ovl_menu_env_now(void* e) { (void)e; return 0; }
 
 #ifdef __cplusplus
 }
