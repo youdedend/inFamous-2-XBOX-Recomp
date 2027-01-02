@@ -2977,7 +2977,7 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
 
 static void ps3_indirect_call_impl(ppu_context* ctx)
 {
-    g_active_ctx = ctx;
+    if (g_active_ctx != ctx) g_active_ctx = ctx;
     /* BCTRL_RING=1: keep the last N indirect-call targets per thread, and let
      * anything that can name a moment dump them. A render path built out of
      * function pointers and vtables -- a scene graph -- cannot be mapped from

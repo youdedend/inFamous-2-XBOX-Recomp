@@ -139,7 +139,7 @@ int if2_guest_launch(If2GuestLaunchConfig const& cfg, std::string& error_out) {
         }
         const std::string stderrLog = JoinWinPath(cfg.local_state_root, "if2_stderr.log");
         if (std::freopen(stderrLog.c_str(), "w", stderr)) {
-            std::setvbuf(stderr, nullptr, _IONBF, 0);
+            std::setvbuf(stderr, nullptr, _IOFBF, 8192);
         }
     }
 
@@ -158,6 +158,10 @@ int if2_guest_launch(If2GuestLaunchConfig const& cfg, std::string& error_out) {
     const std::string ebootCopy = cfg.eboot_path;
     try {
         std::thread worker([ebootCopy]() {
+            const char* crit = std::getenv("IF2_CRITICAL_PRIO");
+            if (!crit || std::strcmp(crit, "0") != 0) {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            }
             std::string arg0 = "InFamous2Recomp";
             std::string arg1 = ebootCopy;
             std::vector<char*> argv;

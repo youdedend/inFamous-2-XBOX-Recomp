@@ -729,6 +729,8 @@ void cellGcm_request_tick(void)
  * pending notifications untouched when another pump is active. */
 void ppu_gcm_pump(void)
 {
+    /* Fast relaxed peek: avoid atomic RMW contention when no callbacks are pending. */
+    if (!s_gcm_pending && !s_user_pending) return;
     if (!GCM_PUMP_TRY_ENTER()) return;
     long p = (long)GCM_PENDING_TAKE();
     u64 user = GCM_USER_PENDING_TAKE();

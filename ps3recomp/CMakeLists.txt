@@ -322,6 +322,17 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
         # hottest SPU op in lifted audio code.
         -msse4.1
     )
+    if(PS3RECOMP_UWP AND MSVC)
+        # clang-cl on Xbox Series S (Zen 2): use /arch:AVX2 and /clang:-O3
+        # -mtune=znver2 -fno-math-errno -ffp-contract=off (no -ffast-math).
+        target_compile_options(ps3recomp_runtime PRIVATE
+            /arch:AVX2
+            /clang:-O3
+            /clang:-mtune=znver2
+            /clang:-fno-math-errno
+            /clang:-ffp-contract=off
+        )
+    endif()
 elseif(MSVC)
     # Real cl.exe -- clang-cl reports its id as Clang and is handled above.
     #

@@ -544,9 +544,16 @@ static int64_t sys_timer_usleep_body(ppu_context* ctx)
         QueryPerformanceCounter(&qpc_start);
         const int64_t qpc_deadline = qpc_start.QuadPart +
             (int64_t)((usec * (uint64_t)s_qpc_freq.QuadPart) / 1000000ULL);
+        const int64_t qpc_64us = (int64_t)((64ULL * (uint64_t)s_qpc_freq.QuadPart) / 1000000ULL);
+        static __declspec(thread) int64_t t_last_yield = 0;
         do {
-            SwitchToThread();
             QueryPerformanceCounter(&qpc_now);
+            if (qpc_now.QuadPart - t_last_yield >= qpc_64us) {
+                t_last_yield = qpc_now.QuadPart;
+                SwitchToThread();
+            } else {
+                YieldProcessor();
+            }
         } while (qpc_now.QuadPart < qpc_deadline);
     }
 #else

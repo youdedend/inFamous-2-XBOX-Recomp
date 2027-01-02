@@ -739,8 +739,21 @@ static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t c
          * once per line with the line's head, so the stuck word is visible
          * without a per-function probe. */
         { static SPU_THREAD_LOCAL uint32_t t_ea; static SPU_THREAD_LOCAL unsigned long t_n;
+          static int s_llar_yield = -1;
+          if (s_llar_yield < 0) {
+              const char* e = getenv("IF2_SPU_LLAR_YIELD");
+              s_llar_yield = (e && *e == '0') ? 0 : 1;
+          }
           if (ea != t_ea) { t_ea = ea; t_n = 0; }
-          else if (++t_n == 4000000) {
+          else {
+              ++t_n;
+#ifdef _WIN32
+              if (s_llar_yield && t_n > 16384 && (t_n & 1023u) == 0) {
+                  YieldProcessor();
+                  SwitchToThread();
+              }
+#endif
+              if (t_n == 4000000) {
               const uint8_t* m = vm_base + ea;
               fprintf(stderr, "[spu-spin] img=%d pc=0x%05X lr=0x%05X GETLLAR ea=0x%08X x4M; line:"
                               " %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n",
@@ -784,7 +797,7 @@ static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t c
                     e = (*end == ',') ? end + 1 : end;
                 } }
               fflush(stderr);
-          } }
+          } } }
         spu_lockline_unlock();
         /* SPU_LLARWATCH=<hex EA>: every GETLLAR of that line, with the LSA it
          * used and the first word as it lands in BOTH places.

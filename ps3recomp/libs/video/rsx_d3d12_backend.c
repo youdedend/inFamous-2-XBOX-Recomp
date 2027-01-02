@@ -589,6 +589,7 @@ typedef struct {
     int hnext;          /* key-map chain: slot index + 1, 0 = end */
     u32 use_batch;      /* batch it was last bound in; == s_tc.batch: bound in this one */
     u64 use_frame;      /* frame it was last validated in (for !s_tc.ww UWP fast path) */
+    u8  stable_frames;  /* consecutive unchanged validations (for TEX_STATIC_SKIP) */
     u32 vround;         /* write-tracking round its bytes were last read or verified */
     u64 hash;           /* full content hash of [off, off+span) (write-watch mode) */
     u32 span;           /* guest bytes the upload reads, from off (all faces) */
@@ -9216,8 +9217,19 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
               }
           } else {
               /* Without MEM_WRITE_WATCH (e.g. UWP), validate at most once per
-               * frame so mid-frame batch splits do not re-hash every texture. */
+               * frame; static textures >=16 KiB unchanged for 4 consecutive
+               * validated frames re-checksum every 16 frames (TEX_STATIC_SKIP=0 disables). */
+              static int s_static_skip = -1;
+              if (s_static_skip < 0) {
+                  const char* e = getenv("TEX_STATIC_SKIP");
+                  s_static_skip = (e && *e == '0') ? 0 : 1;
+              }
               if (c->use_frame == s_d3d.frame_count) {
+                  ok = 1;
+                  s_tc.st_clean++;
+              } else if (s_static_skip && c->stable_frames >= 4 && c->span >= 16384u &&
+                         s_d3d.frame_count >= c->use_frame &&
+                         (s_d3d.frame_count - c->use_frame) < 16u) {
                   ok = 1;
                   s_tc.st_clean++;
               } else {
@@ -9229,7 +9241,12 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
                   pre_csum = tex_csum(vm_base + c->off, nb); have_csum = 1;
                   s_tc.st_csum++;
                   ok = (pre_csum == c->csum);
-                  if (ok) c->use_frame = s_d3d.frame_count;
+                  if (ok) {
+                      c->use_frame = s_d3d.frame_count;
+                      if (c->stable_frames < 255) c->stable_frames++;
+                  } else {
+                      c->stable_frames = 0;
+                  }
               }
           }
           if (perf_on()) s_tc.st_val_s += perf_now() - t0;
@@ -9866,7 +9883,7 @@ tc_reupload:;
 
     t->off = off; t->span = src_span; t->vol = vol;
     t->hash = pre_hash; t->csum = pre_csum;   /* both taken before the conversion read */
-    t->use_batch = s_tc.batch; t->use_frame = s_d3d.frame_count; t->vround = s_tcw.round;
+    t->use_batch = s_tc.batch; t->use_frame = s_d3d.frame_count; t->stable_frames = 0; t->vround = s_tcw.round;
     if (g_tp_on) tp_note_upload(t, !t->mapped, w, h, fmt, cube, kmips, kpitch, nlv, src_span,
                                 tc_fz_src(&fzs, off, src_span));
     if (!t->mapped) {                         /* a new key (a stale one keeps its own) */
@@ -17511,8 +17528,11 @@ static void rf_handoff(u32 fi, double rf0)
              * rate a run script can read without OCR-ing the title bar. */
             { static int fl = -1; if (fl < 0) { const char* e = getenv("FPS_LOG"); fl = (e && *e != '0') ? 1 : 0; }
               static ULONGLONG fl_t0; if (!fl_t0) fl_t0 = tnow;
-              if (fl) fprintf(stderr, "[fps] %.2f draws=%u t=%.0fs%c", s_tframes * 1000.0 / (double)(tnow - s_tt0),
-                              s_dbg_last_draws, (tnow - fl_t0) / 1000.0, 10); }
+              if (fl) {
+                  fprintf(stderr, "[fps] %.2f draws=%u t=%.0fs%c", s_tframes * 1000.0 / (double)(tnow - s_tt0),
+                          s_dbg_last_draws, (tnow - fl_t0) / 1000.0, 10);
+                  fflush(stderr);
+              } }
             s_tframes = 0;
             s_tt0 = tnow;
         }
