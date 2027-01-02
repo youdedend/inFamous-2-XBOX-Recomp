@@ -307,6 +307,24 @@ jobs:
         shell: pwsh
         run: |
           if ($env:EFFECTIVE_RECOMP_MODE -eq 'full') {
+            $ebootStageDir = Join-Path $env:RUNNER_TEMP 'if2-eboot'
+            if (Test-Path $ebootStageDir) { Remove-Item -Recurse -Force $ebootStageDir }
+            New-Item -ItemType Directory -Path $ebootStageDir -Force | Out-Null
+            $ebootCandidates = @(
+              'build-recomp-inputs/EBOOT.elf',
+              'game/hdd0/game/BCUS98125/USRDIR/EBOOT.elf',
+              'game/disc/PS3_GAME/USRDIR/EBOOT.elf'
+            )
+            $foundEboot = $null
+            foreach ($cand in $ebootCandidates) {
+              if (Test-Path $cand) { $foundEboot = $cand; break }
+            }
+            if ($foundEboot) {
+              $dstEboot = Join-Path $ebootStageDir 'EBOOT.elf'
+              Copy-Item $foundEboot $dstEboot
+              $ebootBytes = (Get-Item $dstEboot).Length
+              Write-Host ("::notice title=Bundled EBOOT.elf::" + $foundEboot + " (" + $ebootBytes + " bytes)")
+            }
             foreach ($tmpDir in @('game', 'build-recomp-inputs', 'analysis/pm', 'analysis/jobmods', 'analysis/spu_images')) {
               if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
             }
@@ -389,6 +407,10 @@ jobs:
           $pkgArgs = @('-BuildDir', 'build-uwp', '-OutputDir', 'build-uwp/package', '-RuntimeDllDir', $env:RUNTIME_DLL_DIR, '-PackageVersion', $pkgVersion)
           if ($env:EFFECTIVE_RECOMP_MODE -eq 'full') {
             $pkgArgs += @('-PrxDir', 'generated/prx')
+            $stagedEboot = Join-Path (Join-Path $env:RUNNER_TEMP 'if2-eboot') 'EBOOT.elf'
+            if (Test-Path $stagedEboot) {
+              $pkgArgs += @('-EbootPath', $stagedEboot)
+            }
           }
           pwsh -NoProfile -File scripts/xbox_package.ps1 @pkgArgs
           if ($LASTEXITCODE -ne 0) { throw 'MSIX packaging failed' }

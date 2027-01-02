@@ -197,13 +197,16 @@ std::string ReadIsoTitleId(std::string const& isoPath) {
     ppu_iso iso;
     std::memset(&iso, 0, sizeof iso);
     std::string id;
-    if (ppu_iso_open_file(&iso, isoPath.c_str(), nullptr) == 0) {
+    const int rc = ppu_iso_open_file(&iso, isoPath.c_str(), nullptr);
+    if (rc == 0) {
         const ppu_iso_entry* e = ppu_iso_find(&iso, "/PS3_GAME/PARAM.SFO");
         if (e && e->size > 0 && e->size <= 1024 * 1024) {
             std::vector<uint8_t> buf((size_t)e->size);
             const int64_t n = ppu_iso_read(&iso, e, 0, buf.data(), (size_t)e->size);
             if (n > 0) id = xbox::if2::If2ParseTitleId(buf.data(), (size_t)n);
         }
+    } else if (rc == PPU_ISO_ERR_NEED_KEY) {
+        if2_boot_log_write(("ISO: NEED_KEY (encrypted ISO without matching .dkey): " + isoPath).c_str());
     }
     ppu_iso_close(&iso);
     return id;
@@ -225,7 +228,12 @@ std::string DirnameOf(std::string const& path) {
 std::string ResolveLaunchEbootPath(xbox::ui::ScanResult const& scan,
                                    std::string const& discRoot,
                                    std::string const& hdd0Root,
-                                   std::string const& localStateRoot) {
+                                   std::string const& localStateRoot,
+                                   std::string const& installedLocation) {
+    if (!installedLocation.empty()) {
+        const std::string bundled = Join(installedLocation, "EBOOT.elf");
+        if (HasValidPpu64ElfMagic(bundled)) return bundled;
+    }
     std::vector<std::string> candidates;
     auto push = [&](std::string p) {
         if (!p.empty() && std::find(candidates.begin(), candidates.end(), p) == candidates.end())
@@ -873,9 +881,12 @@ private:
         const auto entries = ListDirectory(Widen(path), accessible, &listError);
         std::vector<xbox::ui::BrowserEntry> modelEntries;
         for (auto const& entry : entries) {
+            const std::string name = Narrow(entry.name);
+            if (!entry.directory && !xbox::ui::IsIsoFilename(name)) continue;
             xbox::ui::BrowserEntry item;
-            item.name = Narrow(entry.name);
+            item.name = name;
             item.path = Narrow(entry.path);
+            item.directory = entry.directory;
             item.accessible = accessible;
             modelEntries.push_back(std::move(item));
         }
@@ -1084,17 +1095,18 @@ private:
         cfg.iso_path = scan.isoPath;
         SaveIf2Ini();
         cfg.settings = xbox::ui::If2IniValues(m_if2Text);
-        cfg.eboot_path = ResolveLaunchEbootPath(scan, cfg.disc_root, cfg.hdd0_root, cfg.local_state_root);
+        try {
+            cfg.installed_location = Narrow(
+                winrt::Windows::ApplicationModel::Package::Current().InstalledLocation().Path().c_str());
+        } catch (...) {}
+        cfg.eboot_path = ResolveLaunchEbootPath(
+            scan, cfg.disc_root, cfg.hdd0_root, cfg.local_state_root, cfg.installed_location);
         if (cfg.eboot_path.empty()) {
             m_ui.SetLaunchError("Decrypted EBOOT.elf not found. Copy EBOOT.elf to PS3_GAME\\USRDIR\\ or LocalState\\EBOOT.elf.");
             LogLine("Launch: refused because no valid decrypted PPU64 EBOOT.elf was found");
             return;
         }
         Log("Launch: resolved decrypted EBOOT.elf = %s", cfg.eboot_path.c_str());
-        try {
-            cfg.installed_location = Narrow(
-                winrt::Windows::ApplicationModel::Package::Current().InstalledLocation().Path().c_str());
-        } catch (...) {}
 
         LogLine("Launch: releasing launcher D3D12 swapchain for one-way guest handoff");
         m_graphicsReady.store(false);

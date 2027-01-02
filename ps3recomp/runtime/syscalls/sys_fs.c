@@ -357,6 +357,68 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
 #endif
 }
 
+#include "../ppu/ppu_iso.h"
+
+static ppu_iso s_sys_fs_iso;
+static int     s_sys_fs_iso_state = 0; /* 0 = untried, 1 = mounted, -1 = unavailable */
+
+static const ppu_iso* sys_fs_iso_get(void)
+{
+    if (s_sys_fs_iso_state != 0)
+        return s_sys_fs_iso_state > 0 ? &s_sys_fs_iso : NULL;
+    const char* path = getenv("PS3_ISO_PATH");
+    if (!path || !*path) {
+        s_sys_fs_iso_state = -1;
+        return NULL;
+    }
+    const char* dkey = getenv("PS3_ISO_DKEY");
+    int rc = ppu_iso_open_file(&s_sys_fs_iso, path, (dkey && *dkey) ? dkey : NULL);
+    if (rc != 0) {
+        fprintf(stderr, "[sys_fs] PS3_ISO_PATH mount failed (rc=%d): %s\n", rc, path);
+        ppu_iso_close(&s_sys_fs_iso);
+        s_sys_fs_iso_state = -1;
+        return NULL;
+    }
+    fprintf(stderr, "[sys_fs] mounted PS3_ISO_PATH: %s\n", path);
+    s_sys_fs_iso_state = 1;
+    return &s_sys_fs_iso;
+}
+
+static int sys_fs_iso_resolve(const char* ps3_path, const ppu_iso_entry** out_entry)
+{
+    if (!ps3_path || !out_entry) return 0;
+    const char* rel = NULL;
+    if (strncmp(ps3_path, "/dev_bdvd/", 10) == 0)      rel = ps3_path + 9;
+    else if (strcmp(ps3_path, "/dev_bdvd") == 0)       rel = "/";
+    else if (strncmp(ps3_path, "/app_home/", 10) == 0) rel = ps3_path + 9;
+    else if (strcmp(ps3_path, "/app_home") == 0)       rel = "/";
+    else return 0;
+
+    const ppu_iso* iso = sys_fs_iso_get();
+    if (!iso) return 0;
+    char norm[512];
+    if (!ppu_iso_normalize(rel, norm, sizeof(norm))) return 0;
+    const ppu_iso_entry* e = ppu_iso_find(iso, norm);
+    if (!e) return 0;
+    *out_entry = e;
+    return 1;
+}
+
+static void fill_cell_stat_iso(uint32_t stat_addr, const ppu_iso_entry* e)
+{
+    uint32_t mode = CELL_FS_S_IRUSR | CELL_FS_S_IRGRP | CELL_FS_S_IROTH;
+    if (e->is_dir) mode |= CELL_FS_S_IFDIR | CELL_FS_S_IXUSR;
+    else           mode |= CELL_FS_S_IFREG;
+    write_be32(stat_addr + 0x00, mode);
+    write_be32(stat_addr + 0x04, 0);
+    write_be32(stat_addr + 0x08, 0);
+    write_be64(stat_addr + 0x0C, 0);
+    write_be64(stat_addr + 0x14, 0);
+    write_be64(stat_addr + 0x1C, 0);
+    write_be64(stat_addr + 0x24, (uint64_t)e->size);
+    write_be64(stat_addr + 0x2C, 4096ULL);
+}
+
 extern int cellPad_host_skip_requested(void);
 
 static int sys_fs_path_is_bik(const char* p)
@@ -391,6 +453,38 @@ int64_t sys_fs_open(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EINVAL;
 
     const char* ps3_path = (const char*)vm_to_host(path_addr);
+
+    /* Direct ISO mount (PS3_ISO_PATH) for /dev_bdvd/* and /app_home/* */
+    {
+        const ppu_iso_entry* iso_e = NULL;
+        if (sys_fs_iso_resolve(ps3_path, &iso_e)) {
+            if (iso_e->is_dir)
+                return (int64_t)(int32_t)CELL_EISDIR;
+            int slot = -1;
+            for (int i = 0; i < SYS_FS_FD_MAX; i++) {
+                if (!g_sys_fs_fds[i].active) { slot = i; break; }
+            }
+            if (slot < 0)
+                return (int64_t)(int32_t)CELL_EMFILE;
+            sys_fs_fd_info* f = &g_sys_fs_fds[slot];
+            f->active    = 1;
+            f->fp        = NULL;
+            f->iso_entry = iso_e;
+            f->iso_pos   = 0;
+            f->flags     = flags;
+            f->is_bik    = sys_fs_path_is_bik(ps3_path);
+            f->bik_skip  = 0;
+            strncpy(f->path, ps3_path, sizeof(f->path) - 1);
+            f->path[sizeof(f->path) - 1] = '\0';
+            strncpy(s_fd_gpath[slot], ps3_path, FSFD_PATH_MAX - 1);
+            s_fd_gpath[slot][FSFD_PATH_MAX - 1] = '\0';
+            s_fd_edat[slot] = 0;
+            int32_t fd = slot + 3;
+            write_be32(fd_out, (uint32_t)fd);
+            return CELL_OK;
+        }
+    }
+
     char host_path[1024];
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
     if (!host_path[0]) return (int64_t)(int32_t)CELL_ENOENT;
@@ -540,9 +634,11 @@ int64_t sys_fs_open(ppu_context* ctx)
     fprintf(stderr, "[sys_fs] open OK: %s\n", host_path);
 
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
-    f->active   = 1;
-    f->fp       = fp;
-    f->flags    = flags;
+    f->active    = 1;
+    f->fp        = fp;
+    f->iso_entry = NULL;
+    f->iso_pos   = 0;
+    f->flags     = flags;
     f->is_bik   = sys_fs_path_is_bik(host_path);
     f->bik_skip = 0;
     strncpy(f->path, host_path, sizeof(f->path) - 1);
@@ -578,7 +674,7 @@ int64_t sys_fs_read(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EBADF;
 
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
-    if (!f->active || !f->fp)
+    if (!f->active || (!f->fp && !f->iso_entry))
         return (int64_t)(int32_t)CELL_EBADF;
 
     /* Instant cutscene / Bink skip: when a .bik fd is active and port 0
@@ -596,6 +692,18 @@ int64_t sys_fs_read(ppu_context* ctx)
                 write_be64(nread_addr, 0);
             return CELL_OK;
         }
+    }
+
+    if (f->iso_entry) {
+        void* buf = vm_to_host(buf_addr);
+        if (size) vm_commit(buf_addr, (uint32_t)size);
+        int64_t got = size ? ppu_iso_read(&s_sys_fs_iso, (const ppu_iso_entry*)f->iso_entry,
+                                          f->iso_pos, buf, (size_t)size) : 0;
+        if (got < 0) return (int64_t)(int32_t)CELL_EIO;
+        f->iso_pos += (uint64_t)got;
+        if (nread_addr != 0)
+            write_be64(nread_addr, (uint64_t)got);
+        return CELL_OK;
     }
 
     void* buf = vm_to_host(buf_addr);
@@ -707,7 +815,9 @@ int64_t sys_fs_close(ppu_context* ctx)
         fclose(f->fp);
         f->fp = NULL;
     }
-    f->active = 0;
+    f->iso_entry = NULL;
+    f->iso_pos   = 0;
+    f->active    = 0;
 
     return CELL_OK;
 }
@@ -737,10 +847,27 @@ int64_t sys_fs_lseek(ppu_context* ctx)
     }
 
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
-    if (!f->active || !f->fp) {
+    if (!f->active || (!f->fp && !f->iso_entry)) {
         if (pos_addr)
             write_be64(pos_addr, 0);
         return 0;
+    }
+
+    if (f->iso_entry) {
+        const ppu_iso_entry* e = (const ppu_iso_entry*)f->iso_entry;
+        int64_t base = 0;
+        switch (whence) {
+            case CELL_FS_SEEK_SET: base = 0; break;
+            case CELL_FS_SEEK_CUR: base = (int64_t)f->iso_pos; break;
+            case CELL_FS_SEEK_END: base = (int64_t)e->size; break;
+            default: return (int64_t)(int32_t)CELL_EINVAL;
+        }
+        int64_t next = base + offset;
+        if (next < 0) return (int64_t)(int32_t)CELL_EINVAL;
+        f->iso_pos = (uint64_t)next;
+        if (pos_addr != 0)
+            write_be64(pos_addr, f->iso_pos);
+        return CELL_OK;
     }
 
     int origin;
@@ -812,6 +939,13 @@ int64_t sys_fs_stat(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EINVAL;
 
     const char* ps3_path = (const char*)vm_to_host(path_addr);
+    {
+        const ppu_iso_entry* iso_e = NULL;
+        if (sys_fs_iso_resolve(ps3_path, &iso_e)) {
+            fill_cell_stat_iso(stat_addr, iso_e);
+            return CELL_OK;
+        }
+    }
     char host_path[1024];
     sys_fs_translate_path(ps3_path, host_path, sizeof(host_path));
     if (!host_path[0]) return (int64_t)(int32_t)CELL_ENOENT;
@@ -846,8 +980,13 @@ int64_t sys_fs_fstat(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EBADF;
 
     sys_fs_fd_info* f = &g_sys_fs_fds[slot];
-    if (!f->active || !f->fp)
+    if (!f->active || (!f->fp && !f->iso_entry))
         return (int64_t)(int32_t)CELL_EBADF;
+
+    if (f->iso_entry) {
+        fill_cell_stat_iso(stat_addr, (const ppu_iso_entry*)f->iso_entry);
+        return CELL_OK;
+    }
 
     IF2_STAT_T st;
 #if SYS_FS_DESKTOP_WIN32

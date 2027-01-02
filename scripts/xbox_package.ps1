@@ -4,6 +4,7 @@ param(
     [string]$OutputDir = [System.IO.Path]::Combine($PSScriptRoot, '..', 'build-uwp', 'package'),
     [string]$RuntimeDllDir = '',
     [string]$PrxDir = '',
+    [string]$EbootPath = '',
     [string]$PackageVersion = ''
 )
 
@@ -110,6 +111,16 @@ if ($PrxDir) {
     New-Item -ItemType Directory -Path $prxDstDir -Force | Out-Null
     Copy-Item $prxSrc (Join-Path $prxDstDir 'libsre.linked.bin')
     Write-Host "Staged PRX image: prx/libsre.linked.bin"
+}
+
+if ($EbootPath) {
+    $ebootSrc = [System.IO.Path]::GetFullPath($EbootPath)
+    if (-not (Test-Path $ebootSrc)) {
+        throw "Required EBOOT.elf missing at EbootPath: $ebootSrc"
+    }
+    Copy-Item $ebootSrc (Join-Path $stage 'EBOOT.elf')
+    $ebootLen = (Get-Item $ebootSrc).Length
+    Write-Host "Staged EBOOT.elf ($ebootLen bytes)"
 }
 
 $package = Join-Path $out 'InFamous2Xbox.msix'
