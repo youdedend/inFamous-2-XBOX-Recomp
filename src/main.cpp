@@ -418,6 +418,7 @@ static void modal_tick(void)
         rsx_backend_present();
     }
     if (g_ss_armed || g_ss_ui_pending) ss_frame_tick(fc);   /* save states: see frame_clock */
+    if2_movie_skip_tick();
 }
 #endif
 
@@ -528,6 +529,10 @@ extern "C" void if2_bsp_configure(void);
 extern "C" void if2_rlist_configure(void);
 extern "C" void if2_scene_configure(void);
 extern "C" void if2_cull_configure(void);
+extern "C" void if2_j217_configure(void);
+extern "C" void if2_anim_configure(void);
+extern "C" void if2_movie_skip_configure(void);
+extern "C" void if2_movie_skip_tick(void);
 
 static DWORD WINAPI frame_clock(LPVOID)
 {
@@ -1238,6 +1243,9 @@ int main(int argc, char** argv)
     if2_rlist_configure();          /* job 225's render-list builder, natively (src/if2_rlist_native.c) */
     if2_scene_configure();          /* job 209's scene walker, natively (src/if2_scene_native.c) */
     if2_cull_configure();           /* job 207's instance culler, natively (src/if2_cull_native.c) */
+    if2_j217_configure();           /* job 217's arc/spark particles, natively (src/if2_j217_native.c) */
+    if2_anim_configure();           /* job 218's AVX2 skeletal animation, natively (src/if2_anim_native.c) */
+    if2_movie_skip_configure();     /* Layer 3 instant Bink cutscene cancel (src/if2_movie_skip.c) */
     s_clock_thread = CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
 #if defined(_WIN32) && !defined(PS3RECOMP_UWP)
     if (getenv("HOST_SAMPLE")) CreateThread(NULL, 0, host_sampler, NULL, 0, NULL);

@@ -393,7 +393,9 @@ else()
         "${_if2_root}/src/if2_cull_native.c"
         "${_if2_root}/src/if2_edge_native.c"
         "${_if2_root}/src/if2_rlist_native.c"
-        "${_if2_root}/src/if2_scene_native.c")
+        "${_if2_root}/src/if2_scene_native.c"
+        "${_if2_root}/src/if2_j217_native.c"
+        "${_if2_root}/src/if2_anim_native.c")
     set_source_files_properties(${_if2_native_spu_accels} PROPERTIES
         COMPILE_OPTIONS "/w;/clang:-O3;/arch:AVX2;/clang:-mtune=znver2;/clang:-fno-math-errno;/clang:-ffp-contract=off;/GS-;/Zc:tlsGuards-")
     ps3recomp_apply_spu_isa(${_if2_native_spu_accels})

@@ -450,6 +450,31 @@ static int sys_fs_path_is_bik(const char* p)
  * r6 = mode (permissions, ignored on Windows)
  * r7 = arg (unused)
  * -----------------------------------------------------------------------*/
+void (*g_sys_fs_movie_open_hook)(int fd, const char* gpath, const char* hpath) = NULL;
+void (*g_sys_fs_movie_close_hook)(int fd) = NULL;
+
+static int sys_fs_movie_skip_match(const char* ps3_path, char* matched, size_t matched_sz)
+{
+    const char* ms = getenv("MOVIE_SKIP");
+    if (!ms || !*ms || !ps3_path) return 0;
+    const char* p = ms;
+    while (*p) {
+        while (*p == ',' || *p == ' ') p++;
+        if (!*p) break;
+        const char* end = p;
+        while (*end && *end != ',') end++;
+        size_t len = (size_t)(end - p);
+        while (len > 0 && p[len - 1] == ' ') len--;
+        if (len > 0 && len < matched_sz) {
+            memcpy(matched, p, len);
+            matched[len] = '\0';
+            if (strstr(ps3_path, matched) != NULL) return 1;
+        }
+        p = (*end == ',') ? end + 1 : end;
+    }
+    return 0;
+}
+
 int64_t sys_fs_open(ppu_context* ctx)
 {
     uint32_t path_addr  = LV2_ARG_PTR(ctx, 0);
@@ -461,6 +486,15 @@ int64_t sys_fs_open(ppu_context* ctx)
         return (int64_t)(int32_t)CELL_EINVAL;
 
     const char* ps3_path = (const char*)vm_to_host(path_addr);
+
+    /* MOVIE_SKIP=<sub1,sub2,...>: return ENOENT for matching movie paths. */
+    {
+        char tok[128];
+        if (sys_fs_movie_skip_match(ps3_path, tok, sizeof(tok))) {
+            fprintf(stderr, "[sys_fs] open '%s' -> ENOENT (MOVIE_SKIP '%s')\n", ps3_path, tok);
+            return (int64_t)(int32_t)CELL_ENOENT;
+        }
+    }
 
     /* Direct ISO mount (PS3_ISO_PATH) for /dev_bdvd/* and /app_home/* */
     {
@@ -488,6 +522,7 @@ int64_t sys_fs_open(ppu_context* ctx)
             s_fd_gpath[slot][FSFD_PATH_MAX - 1] = '\0';
             s_fd_edat[slot] = 0;
             int32_t fd = slot + 3;
+            if (g_sys_fs_movie_open_hook) g_sys_fs_movie_open_hook(fd, ps3_path, NULL);
             write_be32(fd_out, (uint32_t)fd);
             return CELL_OK;
         }
@@ -819,6 +854,7 @@ int64_t sys_fs_close(ppu_context* ctx)
     if (!f->active)
         return (int64_t)(int32_t)CELL_EBADF;
 
+    if (g_sys_fs_movie_close_hook) g_sys_fs_movie_close_hook(fd);
     if (f->fp) {
         fclose(f->fp);
         f->fp = NULL;

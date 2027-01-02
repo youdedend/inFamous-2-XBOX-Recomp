@@ -26,7 +26,7 @@ rm -rf generated/spu_jobs
 # replace them at run time (spu_lifter.py --indirect-calls; other modules unchanged).
 # The BSP clipper of job 216 (0x68D8: src/if2_bsp_native.c), the render-list builder's main of job 225
 # (0x12C60) and the scene walker's worker of job 209 (0x4358: src/if2_scene_native.c) likewise.
-export SPU_JOBMOD_INDIRECT_CALLS="${SPU_JOBMOD_INDIRECT_CALLS-jobmod_d0d15ec83992_ea2a0:0x5740,0x4448,0xAD48,0x5490,0xD0A8,0xD030,0xC7B8,0xA798,0xA3C8;jobmod_9cb47b0cc0eb_e60c0:0x68D8;jobmod_ed956f3d8d84_e14ff0:0x12C60;jobmod_867e5d2348b3_e2898:0x4358}"
+export SPU_JOBMOD_INDIRECT_CALLS="${SPU_JOBMOD_INDIRECT_CALLS-jobmod_d0d15ec83992_ea2a0:0x5740,0x4448,0xAD48,0x5490,0xD0A8,0xD030,0xC7B8,0xA798,0xA3C8;jobmod_9cb47b0cc0eb_e60c0:0x68D8;jobmod_ed956f3d8d84_e14ff0:0x12C60;jobmod_867e5d2348b3_e2898:0x4358;jobmod_a8878f357356_e58a0:0x46D0,0x6740;jobmod_ab654d30fd90_efe70:0x16320,0x17780,0x18B80,0x13FC0,0x1D8E8,0x1DAC0}"
 # The job modules (and the JobChain binaries: lift_jobchain.py sets it itself)
 # keep SPU registers in C locals (spu_lifter.py --reg-cache); SPU_LIFT_RCACHE=0
 # restores the ctx->gpr lift. Not used for the policy modules below.
@@ -45,7 +45,7 @@ PYEOF
 # src/if2_cull_native.c): through the dispatcher too (tools/spu_postlift.py). The modules are named by their bytes'
 # SHA-1: a copy without one of them (a European EBOOT) skips it here, and spu_postlift.py's
 # generated/spu_jobs/if2_job_images.h (image numbers by name) keeps that native rewrite off (src/if2_job_images.h).
-export SPU_JOBMOD_INDIRECT_TAILS="${SPU_JOBMOD_INDIRECT_TAILS-jobmod_7393701cbd39_e1390:0x4030}"
+export SPU_JOBMOD_INDIRECT_TAILS="${SPU_JOBMOD_INDIRECT_TAILS-jobmod_7393701cbd39_e1390:0x4030;jobmod_a8878f357356_e58a0:0x46D0,0x6740;jobmod_ab654d30fd90_efe70:0x16320,0x17780,0x18B80,0x13FC0,0x1D8E8,0x1DAC0}"
 "$PY" tools/spu_postlift.py generated/spu_jobs
 
 if ls analysis/pm/*.bin >/dev/null 2>&1; then
