@@ -407,50 +407,9 @@ static int64_t sys_semaphore_wait_impl(ppu_context* ctx)
 
         /* Bounded slices keep timed waits on the QPC deadline. An untimed
          * wait is sliced too while a save-state switch is set (ss_slice_ms;
-         * INFINITE otherwise), so a blocked thread notices a stop.
-         * PS3_SEM_WAIT_LONG (default 1): timed waits >3ms sleep (left_us - 2000)/1000 ms
-         * in one wait to eliminate 1000Hz wakeups (e.g. Wwise audio threads). */
-#ifdef PS3RECOMP_UWP
-        if (timeout_us > 0) {
-            static int s_sem_long = -1;
-            if (s_sem_long < 0) {
-                const char* e = getenv("PS3_SEM_WAIT_LONG");
-                s_sem_long = (e && *e == '0') ? 0 : 1;
-            }
-            uint64_t left_us = 0;
-            if (s_sem_long) {
-                int64_t now_us = lv2_usec_deadline(0);
-                if (deadline > now_us) left_us = (uint64_t)(deadline - now_us);
-            }
-            if (s_sem_long && left_us > 3000ULL) {
-                DWORD wait_ms = (DWORD)((left_us - 2000ULL) / 1000ULL);
-                DWORD capped = (DWORD)ss_slice_ms(wait_ms);
-                WaitForSingleObject(s->sem_handle, capped ? capped : 1);
-            } else {
-                WaitForSingleObject(s->sem_handle, 1);
-            }
-        } else {
-            WaitForSingleObject(s->sem_handle, (DWORD)ss_slice_ms(INFINITE));
-        }
-#else
+         * INFINITE otherwise), so a blocked thread notices a stop. */
         DWORD ms = (timeout_us == 0) ? (DWORD)ss_slice_ms(INFINITE) : 1;
-        if (timeout_us > 0) {
-            static int s_sem_long = -1;
-            if (s_sem_long < 0) {
-                const char* e = getenv("PS3_SEM_WAIT_LONG");
-                s_sem_long = (e && *e == '0') ? 0 : 1;
-            }
-            if (s_sem_long) {
-                int64_t now_us = lv2_usec_deadline(0);
-                if (deadline > now_us && (uint64_t)(deadline - now_us) > 3000ULL) {
-                    DWORD wait_ms = (DWORD)(((uint64_t)(deadline - now_us) - 2000ULL) / 1000ULL);
-                    ms = (DWORD)ss_slice_ms(wait_ms);
-                    if (!ms) ms = 1;
-                }
-            }
-        }
         WaitForSingleObject(s->sem_handle, ms);
-#endif
 
         EnterCriticalSection(&s->value_lock);
         if (s->waiters > 0) s->waiters--;

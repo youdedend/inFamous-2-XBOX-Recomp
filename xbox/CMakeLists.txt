@@ -142,7 +142,7 @@ target_compile_definitions(if2_uwp_adapters PRIVATE
     PS3RECOMP_UWP UNICODE _UNICODE
     _CRT_SECURE_NO_WARNINGS _CRT_SECURE_NO_DEPRECATE)
 target_compile_options(if2_uwp_adapters PRIVATE
-    /W4 /EHsc /permissive- /arch:AVX2 /clang:-ffp-contract=off)
+    /W4 /EHsc /permissive- /arch:AVX2 /clang:-O3 /clang:-mtune=znver2 /clang:-fno-math-errno /clang:-ffp-contract=off /GS- /Zc:tlsGuards-)
 target_link_libraries(if2_uwp_adapters PRIVATE WindowsApp xaudio2.lib)
 
 # Compile the requested UWP video and game-source translation units separately
@@ -195,7 +195,7 @@ target_compile_definitions(if2_uwp_video_and_src PRIVATE
     PS3RECOMP_UWP UNICODE _UNICODE
     _CRT_SECURE_NO_WARNINGS _CRT_SECURE_NO_DEPRECATE)
 target_compile_options(if2_uwp_video_and_src PRIVATE
-    /W4 /EHsc /permissive- /arch:AVX2 /clang:-ffp-contract=off)
+    /W4 /EHsc /permissive- /arch:AVX2 /clang:-O3 /clang:-mtune=znver2 /clang:-fno-math-errno /clang:-ffp-contract=off /GS- /Zc:tlsGuards-)
 target_link_libraries(if2_uwp_video_and_src PRIVATE WindowsApp)
 
 # Public dry-run source set.  ppu_recomp_stub.c supplies only an empty function
@@ -384,7 +384,7 @@ else()
         target_compile_definitions(InFamous2Recomp PRIVATE IF2_HAVE_LIBSRE=1)
     endif()
     target_compile_options(InFamous2Recomp PRIVATE
-        /EHsc /arch:AVX2 /clang:-ffp-contract=off)
+        /EHsc /arch:AVX2 /clang:-O3 /clang:-mtune=znver2 /clang:-fno-math-errno /clang:-ffp-contract=off /GS- /Zc:tlsGuards-)
     set_source_files_properties(${_if2_ppu_sources} ${_if2_libsre_lifted} PROPERTIES
         COMPILE_DEFINITIONS "PPU_VM_INLINE=1;PPU_VM_INLINE_WRITES=0"
         COMPILE_OPTIONS "/w;/bigobj;/clang:-O3;/arch:AVX2;/clang:-mtune=znver2;/clang:-fno-math-errno;/clang:-ffp-contract=off;/FI${_if2_ps3recomp}/runtime/ppu/ppu_vm_inline.h;/GS-;/Zc:tlsGuards-")
@@ -395,7 +395,9 @@ else()
         "${_if2_root}/src/if2_rlist_native.c"
         "${_if2_root}/src/if2_scene_native.c"
         "${_if2_root}/src/if2_j217_native.c"
-        "${_if2_root}/src/if2_anim_native.c")
+        "${_if2_root}/src/if2_anim_native.c"
+        "${_if2_root}/src/if2_j201_native.c"
+        "${_if2_root}/src/if2_j216_fans_native.c")
     set_source_files_properties(${_if2_native_spu_accels} PROPERTIES
         COMPILE_OPTIONS "/w;/clang:-O3;/arch:AVX2;/clang:-mtune=znver2;/clang:-fno-math-errno;/clang:-ffp-contract=off;/GS-;/Zc:tlsGuards-")
     ps3recomp_apply_spu_isa(${_if2_native_spu_accels})

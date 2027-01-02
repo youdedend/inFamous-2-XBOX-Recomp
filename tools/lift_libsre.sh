@@ -38,13 +38,7 @@ if [ -z "${PYTHON:-}" ]; then
     if python3 -c "" >/dev/null 2>&1; then PYTHON=python3; else PYTHON=python; fi
 fi
 PY="$PYTHON"
-if [ -n "${PS3RECOMP:-}" ]; then
-    SDK="$PS3RECOMP"
-elif [ -f "ps3recomp/CMakeLists.txt" ]; then
-    SDK="ps3recomp"
-else
-    SDK="external/ps3recomp"
-fi
+SDK="${PS3RECOMP:-external/ps3recomp}"
 PPU_ONLY=0
 if [ "${1:-}" = "--ppu-only" ]; then
     PPU_ONLY=1

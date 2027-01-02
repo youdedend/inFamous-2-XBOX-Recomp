@@ -156,11 +156,11 @@ extern "C" void if2_glight_configure(void)
     const int on = !(ov[0] == '0' || !strcmp(ov, "off") || !strcmp(ov, "false"));
     s_verify = v && *v && *v != '0';
     if (!on && !s_verify) return;
-#if !IF2_EBOOT_V104
+#if !IF2_EBOOT_KNOWN
     /* The lighting module itself can match a US build's, but the SSAO job's and its plug-ins' image numbers, the
-     * SSAO parameters' guest address and the G-buffer copies' addresses above are the US 1.04 EBOOT's (issue 30: a
-     * European or 1.00 disc copy got green, unlit scenes). Off here: the lighting and SSAO jobs run on the SPUs. */
-    fprintf(stderr, "[GLIGHT] the GPU lighting is made for the US 1.04 EBOOT (%s is not one): GL1 off, the SPUs light%c",
+     * SSAO parameters' guest address and the G-buffer copies' addresses above are the US EBOOTs' (issue 30: a
+     * European copy got green, unlit scenes). Off here: the lighting and SSAO jobs run on the SPUs as before. */
+    fprintf(stderr, "[GLIGHT] the GPU lighting is made for the US EBOOTs (%s is not one): GL1 off, the SPUs light%c",
             IF2_EBOOT_NAME, 10);
     return;
 #endif

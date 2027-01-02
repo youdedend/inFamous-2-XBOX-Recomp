@@ -1819,12 +1819,8 @@ bool D3D12Overlay::DrawFrame(UiModel& m, uint64_t nowMs, std::string& error) {
             }
             if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "IDXGISurface query(%u) failed (0x%08lX)", i, (unsigned long)hr); error = b; return false; }
 
-            DXGI_SURFACE_DESC sd{};
-            hr = surf->GetDesc(&sd);
-            if (FAILED(hr)) { char b[128]; std::snprintf(b, sizeof b, "IDXGISurface::GetDesc(%u) failed (0x%08lX)", i, (unsigned long)hr); error = b; return false; }
-
             D2D1_BITMAP_PROPERTIES1 bp{};
-            bp.pixelFormat = D2D1::PixelFormat(sd.Format, D2D1_ALPHA_MODE_IGNORE);
+            bp.pixelFormat = D2D1::PixelFormat(DXGI_FORMAT_R8G8B8A8_UNORM, D2D1_ALPHA_MODE_IGNORE);
             bp.dpiX = 96.0f;
             bp.dpiY = 96.0f;
             bp.bitmapOptions = D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;

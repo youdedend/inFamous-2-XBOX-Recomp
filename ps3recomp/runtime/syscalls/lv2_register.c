@@ -377,6 +377,15 @@ static int hp_auto(int nc, const char** why)
         *why = "a hybrid CPU with under 6 P-cores: off"; return 0;
     }
     if (F >= 6 && smt && onellc) { *why = "6+ cores of one kind sharing one cache, with SMT"; return 2; }
+#ifdef PS3RECOMP_UWP
+    if (F >= 4 && F < 6) {
+        const char* xbe = getenv("IF2_XBOX_PLACEMENT");
+        if (!xbe || xbe[0] != '0') {
+            *why = "xbox-4c mode 1: frame_clock on highest core, rest on remaining cores";
+            return 1;
+        }
+    }
+#endif
     *why = F < 6 ? "under 6 cores: off (measured: no gain on 4)" : !smt ? "no SMT: off (too little left for the rest)" : "two caches: off";
     return 0;
 }

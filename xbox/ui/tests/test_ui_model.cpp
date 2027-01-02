@@ -20,8 +20,8 @@ int main() {
     Check(If2TitleIdSupported("BCES01143"), "EU title ID");
     Check(If2TitleIdSupported("BCES01144"), "EU title ID 2");
     Check(!If2TitleIdSupported("BCUS98126"), "other game rejected");
-    Check(If2Fields().size() == 14, "fourteen IF2 settings");
-    Check(If2IniDefaults().size() == 14, "fourteen defaults");
+    Check(If2Fields().size() == 10, "ten IF2 settings");
+    Check(If2IniDefaults().size() == 10, "ten defaults");
 
     const std::string original = "# keep me\nIF2_FPS=30\nCUSTOM=value\n";
     const std::string merged = If2IniMerge(original, {{"IF2_FPS", "60"}, {"IF2_AA", "fxaa"}});
@@ -83,7 +83,7 @@ int main() {
     model.Apply(Action::Back);
     Check(!model.browserMode(), "Back closes browser");
     Check(model.SettingsRows().size() == (size_t)UiModel::kTotalSettingsRows, "settings row counts");
-    Check(UiModel::kTotalSettingsRows == 18, "no unsupported settings rows");
+    Check(UiModel::kTotalSettingsRows == 14, "no unsupported settings rows");
     Check(GuideChapters().size() == 5, "five guide chapters");
     Check(HasArabicUtf8("مرحبا"), "Arabic UTF-8 detection");
     Check(IsRtlText("مرحبا") && !IsRtlText("inFAMOUS"), "RTL detection");

@@ -567,6 +567,11 @@ static int iso_write_refused(const char* gpath)
 }
 
 /* ---- handlers ---- */
+extern "C" {
+void (*g_ppu_fs_movie_open_hook)(int fd, const char* gpath, const char* hpath) = nullptr;
+void (*g_ppu_fs_movie_close_hook)(int fd) = nullptr;
+}
+
 static void cellFsOpen(ppu_context* ctx)
 {
     char gpath[1024], hpath[1100];
@@ -674,6 +679,7 @@ static void cellFsOpen(ppu_context* ctx)
         fprintf(stderr,"[USMBT] open '%s' -> fd %d\n", gpath, fd); fflush(stderr);
         ydkj_host_bt("usm-open");
     }
+    if (g_ppu_fs_movie_open_hook) g_ppu_fs_movie_open_hook(fd, gpath, hpath);
     ctx->gpr[3] = CELL_OK;
 }
 
@@ -800,6 +806,7 @@ static void cellFsSdataOpen(ppu_context* ctx)
 static void cellFsClose(ppu_context* ctx)
 {
     const int fd = (int)(uint32_t)ctx->gpr[3];
+    if (g_ppu_fs_movie_close_hook) g_ppu_fs_movie_close_hook(fd);
     if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
         fprintf(stderr, "[fs] close fd=%d  (by %s)\n", fd, w); }
     FILE* file = nullptr;

@@ -692,6 +692,7 @@ int64_t sys_fs_open(ppu_context* ctx)
 
     /* FD is slot + 3 (reserve 0=stdin, 1=stdout, 2=stderr) */
     int32_t fd = slot + 3;
+    if (g_sys_fs_movie_open_hook) g_sys_fs_movie_open_hook(fd, ps3_path, host_path);
     write_be32(fd_out, (uint32_t)fd);
 
     return CELL_OK;

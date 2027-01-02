@@ -16,13 +16,7 @@ if [ -z "${PYTHON:-}" ]; then
     if python3 -c "" >/dev/null 2>&1; then PYTHON=python3; else PYTHON=python; fi
 fi
 PY="$PYTHON"
-if [ -n "${PS3RECOMP:-}" ]; then
-    SDK="$PS3RECOMP"
-elif [ -f "ps3recomp/CMakeLists.txt" ]; then
-    SDK="ps3recomp"
-else
-    SDK="external/ps3recomp"
-fi
+SDK="${PS3RECOMP:-external/ps3recomp}"
 
 [ -f analysis/inputs.json ] || { echo "run tools/check_inputs.py first"; exit 1; }
 EBOOT="$("$PY" -c 'import json;print(json.load(open("analysis/inputs.json"))["eboot"])')"

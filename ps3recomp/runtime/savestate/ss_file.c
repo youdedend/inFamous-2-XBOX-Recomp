@@ -119,14 +119,8 @@ static DWORD cz_alg(int codec) { return (codec == P3SS_CODEC_XPRESS ? CZ_ALG_XPR
 static int cpu_count(void)
 {
 #ifdef _WIN32
-#ifdef PS3RECOMP_UWP
-    SYSTEM_INFO si;
-    GetNativeSystemInfo(&si);
-    return si.dwNumberOfProcessors ? (int)si.dwNumberOfProcessors : 4;
-#else
     DWORD n = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     return n ? (int)n : 4;
-#endif
 #else
     return 4;
 #endif

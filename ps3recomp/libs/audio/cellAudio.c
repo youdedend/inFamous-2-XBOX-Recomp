@@ -542,13 +542,10 @@ static volatile LONG s_xa_voice_error = 0;
  * interfaces.  Initialize COM for the calling thread around engine creation,
  * release, and StartEngine/StopEngine.  Each successful call, including
  * S_FALSE, is balanced on that same thread. */
-#ifndef RPC_E_CHANGED_MODE
-#define RPC_E_CHANGED_MODE ((HRESULT)0x80010106L)
-#endif
 static int xa_com_enter(HRESULT* hr)
 {
     *hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-    return SUCCEEDED(*hr) || *hr == RPC_E_CHANGED_MODE;
+    return SUCCEEDED(*hr);
 }
 static void xa_com_leave(HRESULT hr)
 {

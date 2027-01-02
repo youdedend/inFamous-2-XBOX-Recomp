@@ -2,10 +2,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$BuildDir,
     [string]$OutputDir = [System.IO.Path]::Combine($PSScriptRoot, '..', 'build-uwp', 'package'),
-    [string]$RuntimeDllDir = '',
-    [string]$PrxDir = '',
-    [string]$EbootPath = '',
-    [string]$PackageVersion = ''
+    [string]$RuntimeDllDir = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -77,20 +74,6 @@ New-Item -ItemType Directory -Path (Join-Path $stage 'Assets') -Force | Out-Null
 Copy-Item $exe.FullName (Join-Path $stage 'InFamous2Recomp.exe')
 # makeappx requires this exact filename in the package root.
 Copy-Item $manifest (Join-Path $stage 'AppxManifest.xml')
-$stagedManifest = Join-Path $stage 'AppxManifest.xml'
-if ($PackageVersion) {
-    if ($PackageVersion -notmatch '^\d+\.\d+\.\d+\.\d+$') {
-        throw "Invalid PackageVersion format (expected Major.Minor.Build.Revision): $PackageVersion"
-    }
-    [xml]$xml = Get-Content -LiteralPath $stagedManifest -Raw -Encoding UTF8
-    $ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
-    $ns.AddNamespace('m', $xml.DocumentElement.NamespaceURI)
-    $identityNode = $xml.SelectSingleNode('/m:Package/m:Identity', $ns)
-    if (-not $identityNode) { throw 'Staged AppxManifest.xml is missing <Identity>' }
-    $identityNode.SetAttribute('Version', $PackageVersion)
-    $xml.Save($stagedManifest)
-    Write-Host "Staged AppxManifest.xml Identity Version=$PackageVersion"
-}
 # Do not package local Python cache files; retain licenses and provenance.
 Get-ChildItem $assets -Force |
     Where-Object { $_.Name -ne '__pycache__' -and $_.Extension -ne '.pyc' } |
@@ -101,27 +84,6 @@ foreach ($name in $required) {
 # D3DCompile is a runtime dependency of the video backend; stage the SDK
 # redistributable rather than relying on a developer machine's installation.
 Copy-Item $d3dCompilerDll (Join-Path $stage 'd3dcompiler_47.dll')
-
-if ($PrxDir) {
-    $prxSrc = Join-Path ([System.IO.Path]::GetFullPath($PrxDir)) 'libsre.linked.bin'
-    if (-not (Test-Path $prxSrc)) {
-        throw "Required PRX image missing from PrxDir: $prxSrc"
-    }
-    $prxDstDir = Join-Path $stage 'prx'
-    New-Item -ItemType Directory -Path $prxDstDir -Force | Out-Null
-    Copy-Item $prxSrc (Join-Path $prxDstDir 'libsre.linked.bin')
-    Write-Host "Staged PRX image: prx/libsre.linked.bin"
-}
-
-if ($EbootPath) {
-    $ebootSrc = [System.IO.Path]::GetFullPath($EbootPath)
-    if (-not (Test-Path $ebootSrc)) {
-        throw "Required EBOOT.elf missing at EbootPath: $ebootSrc"
-    }
-    Copy-Item $ebootSrc (Join-Path $stage 'EBOOT.elf')
-    $ebootLen = (Get-Item $ebootSrc).Length
-    Write-Host "Staged EBOOT.elf ($ebootLen bytes)"
-}
 
 $package = Join-Path $out 'InFamous2Xbox.msix'
 & $makeappxPath pack /d $stage /p $package /o

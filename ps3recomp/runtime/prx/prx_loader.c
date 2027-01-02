@@ -10,11 +10,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifdef PS3RECOMP_UWP
-#  include "uwp_fs.h"
-#  include "../memory/vm.h"
-#endif
-
 /* The runtime's guest memory: host_ptr = vm_base + guest_addr. Declared by
  * runtime/memory/vm.h; we only need the symbol, so extern it directly to keep
  * the loader independent of the memory backend's init path. */
@@ -77,13 +72,6 @@ prx_load_result prx_load_module(const prx_module* m, prx_register_fn reg)
      * The bytes already carry base-applied addresses (prx_relocate.py), so the
      * module's data, OPDs and pointer tables are immediately consistent with
      * the lifted code and the OPD-walking dispatcher. */
-#ifdef PS3RECOMP_UWP
-    if (vm_commit(m->base, m->image_size) != CELL_OK) {
-        fprintf(stderr, "[prx] load failed: vm_commit 0x%08X+0x%X failed\n",
-                m->base, m->image_size);
-        return r;
-    }
-#endif
     memcpy(vm_base + m->base, m->image, m->image_size);
 
     /* Step B — register every lifted function at its guest address. The lift

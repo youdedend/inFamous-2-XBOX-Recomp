@@ -10,13 +10,9 @@ project(infamous2
 # Round 1 is deliberately a separate, guest-free UWP target.  Return before
 # the desktop build looks for a player-supplied lift or adds ps3recomp.
 option(IF2_UWP_DRYRUN "Build only the AppContainer UI/dry-run shell (Round 1)" OFF)
-option(IF2_UWP_FULL_LIFT "Build the full-lift AppContainer UWP package (Round 3)" OFF)
-if(IF2_UWP_DRYRUN AND IF2_UWP_FULL_LIFT)
-    message(FATAL_ERROR "IF2_UWP_DRYRUN and IF2_UWP_FULL_LIFT are mutually exclusive")
-endif()
-if(IF2_UWP_DRYRUN OR IF2_UWP_FULL_LIFT)
+if(IF2_UWP_DRYRUN)
     if(NOT WIN32)
-        message(FATAL_ERROR "IF2_UWP_DRYRUN / IF2_UWP_FULL_LIFT requires a Windows UWP toolchain")
+        message(FATAL_ERROR "IF2_UWP_DRYRUN requires a Windows UWP toolchain")
     endif()
     add_subdirectory(xbox)
     return()

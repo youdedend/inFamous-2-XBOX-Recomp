@@ -246,14 +246,12 @@ int main(void) {
     flush_fail=0;
     audio_backend_shutdown(); audio_backend_shutdown(); CoUninitialize(); cleaned();
 
-    reset(); com_hr=(HRESULT)0x8007000E;
+    reset(); com_hr=(HRESULT)0x80010106;
     assert(audio_backend_init()==-1 && !engine.live && !s_xa && com_balance==0);
     com_hr=S_OK; CoInitializeEx(NULL, COINIT_MULTITHREADED);
     assert(audio_backend_init()==0);
-    com_hr=(HRESULT)0x80010106;
-    cellAudio_host_suspend(); assert(s_xa_engine_stopped && com_balance==1);
-    cellAudio_host_resume(); assert(!s_xa_engine_stopped && com_balance==1);
-    com_hr=S_OK;
+    cellAudio_host_suspend(); assert(s_xa_engine_stopped);
+    cellAudio_host_resume(); assert(!s_xa_engine_stopped);
     audio_backend_shutdown(); CoUninitialize(); cleaned();
     puts("XAudio2 backend: success, failures/retries, NULL results, callbacks, stale-generation protection, timeout, voice error, COM and cleanup PASS");
 }

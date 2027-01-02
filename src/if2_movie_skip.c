@@ -51,9 +51,11 @@ typedef struct {
 extern int padhost_get(int port, void* out_state);
 #endif
 
-/* Hooks registered into sys_fs.c (and ppu_fs.cpp if present). */
+/* Hooks registered into sys_fs.c and ppu_fs.cpp. */
 extern void (*g_sys_fs_movie_open_hook)(int fd, const char* gpath, const char* hpath);
 extern void (*g_sys_fs_movie_close_hook)(int fd);
+extern void (*g_ppu_fs_movie_open_hook)(int fd, const char* gpath, const char* hpath);
+extern void (*g_ppu_fs_movie_close_hook)(int fd);
 
 #define MS_MAX 8
 #define MS_HOLD_MS 500ull   /* hold Menu >= 500ms to cancel */
@@ -342,4 +344,6 @@ void if2_movie_skip_configure(void)
 {
     g_sys_fs_movie_open_hook  = if2_movie_note_open;
     g_sys_fs_movie_close_hook = if2_movie_note_close;
+    g_ppu_fs_movie_open_hook  = if2_movie_note_open;
+    g_ppu_fs_movie_close_hook = if2_movie_note_close;
 }

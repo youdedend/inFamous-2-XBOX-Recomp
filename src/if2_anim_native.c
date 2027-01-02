@@ -555,9 +555,11 @@ static spu_fn_t s_orig[K_N];
 static inline void a218_dispatch(spu_context* ctx, int k)
 {
     long long it = 0;
-    if (!s_kfn[k](ctx->gpr, ctx->ls, &it) && s_orig[k]) {
-        s_orig[k](ctx);
+    if (s_kfn[k](ctx->gpr, ctx->ls, &it)) {
+        SPU_RET(ctx);
+        return;
     }
+    if (s_orig[k]) s_orig[k](ctx);
 }
 
 static void a218_h16320(spu_context* ctx) { a218_dispatch(ctx, K_16320); }

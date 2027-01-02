@@ -120,11 +120,7 @@ s32 cellFiberPpuInitialize(void)
 
 #ifdef _WIN32
     /* Convert the current thread to a fiber so we can switch */
-#ifdef PS3RECOMP_UWP
-    s_scheduler_fiber = ConvertThreadToFiberEx(NULL, 0);
-#else
     s_scheduler_fiber = ConvertThreadToFiber(NULL);
-#endif
     if (!s_scheduler_fiber) {
         /* Already a fiber (e.g., re-init) */
         s_scheduler_fiber = GetCurrentFiber();
@@ -213,13 +209,8 @@ s32 cellFiberPpuCreateFiber(CellFiber* fiber, CellFiberEntry entry,
            idx, f->name[0] ? f->name : "(unnamed)", f->stack_size);
 
 #ifdef _WIN32
-#ifdef PS3RECOMP_UWP
-    f->native_fiber = CreateFiberEx(f->stack_size, f->stack_size, 0,
-                                     fiber_trampoline, (LPVOID)(uintptr_t)idx);
-#else
     f->native_fiber = CreateFiber(f->stack_size, fiber_trampoline,
                                    (LPVOID)(uintptr_t)idx);
-#endif
     if (!f->native_fiber) {
         f->in_use = 0;
         return (s32)CELL_FIBER_ERROR_NOMEM;

@@ -531,6 +531,8 @@ extern "C" void if2_scene_configure(void);
 extern "C" void if2_cull_configure(void);
 extern "C" void if2_j217_configure(void);
 extern "C" void if2_anim_configure(void);
+extern "C" void if2_j201_configure(void);
+extern "C" void if2_j216_fans_configure(void);
 extern "C" void if2_movie_skip_configure(void);
 extern "C" void if2_movie_skip_tick(void);
 
@@ -659,6 +661,7 @@ static DWORD WINAPI frame_clock(LPVOID)
          * (g_ss_ui_pending) is handed to the save-state engine here too: the
          * window procedure only queues it. */
         if (g_ss_armed || g_ss_ui_pending) ss_frame_tick(cellGcm_flip_request_count());
+        if2_movie_skip_tick();
     }
     return 0;
 }
@@ -1245,6 +1248,8 @@ int main(int argc, char** argv)
     if2_cull_configure();           /* job 207's instance culler, natively (src/if2_cull_native.c) */
     if2_j217_configure();           /* job 217's arc/spark particles, natively (src/if2_j217_native.c) */
     if2_anim_configure();           /* job 218's AVX2 skeletal animation, natively (src/if2_anim_native.c) */
+    if2_j201_configure();           /* job 201's 4D particle noise, natively (src/if2_j201_native.c) */
+    if2_j216_fans_configure();      /* job 216's BSP triangle fans, natively (src/if2_j216_fans_native.c) */
     if2_movie_skip_configure();     /* Layer 3 instant Bink cutscene cancel (src/if2_movie_skip.c) */
     s_clock_thread = CreateThread(NULL, 4u * 1024 * 1024, frame_clock, NULL, 0, NULL);
 #if defined(_WIN32) && !defined(PS3RECOMP_UWP)

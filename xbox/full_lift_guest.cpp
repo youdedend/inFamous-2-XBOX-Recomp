@@ -134,6 +134,8 @@ int if2_guest_launch(If2GuestLaunchConfig const& cfg, std::string& error_out) {
     SetEnvDefault("PS3_NULL_READ_STACK", "40");
     SetEnvDefault("D3D12_DRED", "0");
     SetEnvDefault("FPS_LOG", "1");
+    SetEnvDefault("GLIGHT", "1");
+    SetEnvDefault("GLIGHT_AO", "1");
     SetEnvDefault("GLIGHT_GBUF_GPU", "1");
     SetEnvDefault("IF2_SKIP_MOVIES", "1");
     if (!cfg.local_state_root.empty()) {

@@ -271,10 +271,6 @@ void cellPad_host_input_hold(int on);
 int  cellPad_host_input_held(void);
 #endif
 
-/* Returns 1 when port 0 requests an instant cutscene/Bink skip:
- * either L1+R1+START pressed together, or START held continuously for >= 500ms. */
-int  cellPad_host_skip_requested(void);
-
 #ifdef __cplusplus
 }
 #endif

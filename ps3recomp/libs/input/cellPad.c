@@ -2266,37 +2266,3 @@ void cellPad_ss_after_release(void)
     fflush(stdout);
     pad_init_backend();
 }
-
-int cellPad_host_skip_requested(void)
-{
-    static uint64_t s_start_hold_ms = 0;
-    uint32_t btns = s_host_state[0].buttons;
-#if PAD_BACKEND_HOST
-    {
-        PadHostPortState st;
-        if (padhost_get(0, &st))
-            btns |= st.buttons;
-    }
-#endif
-    const uint32_t combo = CELL_PAD_CTRL_L1 | CELL_PAD_CTRL_R1 | CELL_PAD_CTRL_START;
-    if ((btns & combo) == combo)
-        return 1;
-    if (btns & CELL_PAD_CTRL_START) {
-        uint64_t now_ms = 0;
-#ifdef _WIN32
-        now_ms = (uint64_t)GetTickCount64();
-#else
-        struct timespec ts;
-        if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
-            now_ms = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
-#endif
-        if (s_start_hold_ms == 0) {
-            s_start_hold_ms = now_ms ? now_ms : 1;
-        } else if (now_ms >= s_start_hold_ms && (now_ms - s_start_hold_ms) >= 500ULL) {
-            return 1;
-        }
-    } else {
-        s_start_hold_ms = 0;
-    }
-    return 0;
-}

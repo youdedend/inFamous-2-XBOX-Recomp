@@ -59,12 +59,20 @@ static spu_fn_t s_orig[2];
 
 static void j217_hook_46d0(spu_context* ctx)
 {
-    if (!v46d0(ctx) && s_orig[0]) s_orig[0](ctx);
+    if (v46d0(ctx)) {
+        SPU_RET(ctx);
+        return;
+    }
+    if (s_orig[0]) s_orig[0](ctx);
 }
 
 static void j217_hook_6740(spu_context* ctx)
 {
-    if (!v6740(ctx) && s_orig[1]) s_orig[1](ctx);
+    if (v6740(ctx)) {
+        SPU_RET(ctx);
+        return;
+    }
+    if (s_orig[1]) s_orig[1](ctx);
 }
 
 void if2_j217_configure(void)
@@ -74,7 +82,10 @@ void if2_j217_configure(void)
         fprintf(stderr, "[j217] native disabled (IF2_J217_NATIVE=0)\n");
         return;
     }
-    if (J217_IMAGE == IF2_IMG_MISSING) return;
+    if (J217_IMAGE == IF2_IMG_MISSING) {
+        fprintf(stderr, "[j217] skipped: IF2_IMG_jobmod_a8878f357356_e58a0 missing\n");
+        return;
+    }
     s_orig[0] = spu_registry_replace(J217_IMAGE, 0x46D0u, j217_hook_46d0);
     s_orig[1] = spu_registry_replace(J217_IMAGE, 0x6740u, j217_hook_6740);
     fprintf(stderr, "[j217] native active (img=%d 0x46D0=%d 0x6740=%d)\n",

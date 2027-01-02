@@ -729,8 +729,6 @@ void cellGcm_request_tick(void)
  * pending notifications untouched when another pump is active. */
 void ppu_gcm_pump(void)
 {
-    /* Fast relaxed peek: avoid atomic RMW contention when no callbacks are pending. */
-    if (!s_gcm_pending && !s_user_pending) return;
     if (!GCM_PUMP_TRY_ENTER()) return;
     long p = (long)GCM_PENDING_TAKE();
     u64 user = GCM_USER_PENDING_TAKE();
@@ -3184,13 +3182,9 @@ static void gcm_vsync_pace(void)
         ph = f.QuadPart / 2000;                                  /* release 0.5 ms after the vblank */
         tmr = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
         if (!tmr) tmr = CreateWaitableTimerExW(NULL, NULL, 0, TIMER_ALL_ACCESS);
-#ifdef PS3RECOMP_UWP
-        const DWORD hz = 60u;
-#else
         DEVMODEA dm; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
         const DWORD hz = (EnumDisplaySettingsA(NULL, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1)
                          ? dm.dmDisplayFrequency : 60u;
-#endif
         per_fb = f.QuadPart / (LONGLONG)hz;
         const char* e = getenv("FRAME_LIMIT_LOG");
         logon = (e && *e && *e != '0') ? 1 : 0;

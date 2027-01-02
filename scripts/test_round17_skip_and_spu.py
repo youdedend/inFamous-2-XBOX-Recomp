@@ -57,6 +57,15 @@ int main() {
 """
 
 def main() -> int:
+    for rel in [
+        "src/if2_anim_native.c",
+        "src/if2_j217_native.c",
+        "src/if2_j201_native.c",
+        "src/if2_j216_fans_native.c",
+    ]:
+        txt = Path(rel).read_text(encoding="utf-8")
+        assert "spu_registry_replace" in txt, f"{rel} missing spu_registry_replace"
+        assert "SPU_RET(ctx);" in txt, f"{rel} missing SPU_RET(ctx) on handled path"
     with tempfile.TemporaryDirectory() as td:
         cpp = Path(td) / "test_r17.cpp"
         exe = Path(td) / "test_r17"
