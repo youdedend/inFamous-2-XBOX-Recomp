@@ -100,7 +100,7 @@ if(WIN32 AND NOT PS3RECOMP_UWP)
 endif()
 if(PS3RECOMP_UWP)
     list(FILTER HLE_SOURCES EXCLUDE REGEX
-        "/libs/video/(ovl|ovl_menu|rsx_winmenu)\\.c$|/libs/input/(pad_hid_generic|pad_hid_sony|pad_hid_switch|pad_host_win)\\.c$")
+        "/libs/video/(ovl|rsx_winmenu)\\.c$|/libs/input/(pad_hid_generic|pad_hid_sony|pad_hid_switch|pad_host_win)\\.c$")
 endif()
 # cellAtrac decodes with FFmpeg's ATRAC3plus decoder as extracted by PPSSPP
 # (LGPL-2.1, kept separate in third_party/at3_standalone -- see its README).
