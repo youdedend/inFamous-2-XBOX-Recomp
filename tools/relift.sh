@@ -102,7 +102,7 @@ if [ "${PPU_OPT_TAIL:-1}" != "0" ]; then
     "$PY" tools/ppu_opt_tail.py "generated/ppu/ppu_recomp_*.cpp"
 fi
 if [ "${PPU_OPT_REGLOCALS:-1}" != "0" ]; then
-    "$PY" tools/ppu_reg_locals.py --tree generated/ppu --out generated/ppu --no-header-blocks --stats
+    "$PY" tools/ppu_reg_locals.py --dir generated/ppu --out generated/ppu --no-header-blocks --stats
 fi
 
 # ---- SPU lift -------------------------------------------------------------
