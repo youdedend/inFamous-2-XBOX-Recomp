@@ -51,6 +51,13 @@
 #define SPU_LS_BASE(c) ((c)->ls)
 #endif
 #define NAT_BAR(x) __asm__("" : "+x"(x))
+#define spu_fa_lean   spu_fa
+#define spu_fs_lean   spu_fs
+#define spu_fm_lean   spu_fm
+#define spu_fma_lean  spu_fma
+#define spu_fms_lean  spu_fms
+#define spu_fnms_lean spu_fnms
+#define spu_fcgt_lean spu_fcgt
 #include "if2_job_images.h"
 #if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
