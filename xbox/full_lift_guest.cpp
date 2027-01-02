@@ -69,7 +69,7 @@ static void ApplyIf2Settings(std::map<std::string, std::string> const& settings)
     const std::string res = get("IF2_RES");
     if (res == "1440p") _putenv_s("RES_SCALE", "2");
     else if (res == "4k") _putenv_s("RES_SCALE", "3");
-    else if (!res.empty()) _putenv_s("RES_SCALE", "0");
+    /* Leave RES_SCALE unset for 720p/default to avoid RES_SCALE=0 warning. */
 
     const std::string ss = get("IF2_SAVE_STATES");
     if (ss == "0") _putenv_s("SAVESTATES", "0");
@@ -83,6 +83,10 @@ static void ApplyIf2Settings(std::map<std::string, std::string> const& settings)
 
     const std::string skipMovies = get("IF2_SKIP_MOVIES");
     if (skipMovies == "0" || skipMovies == "1") _putenv_s("IF2_SKIP_MOVIES", skipMovies.c_str());
+    const char* curSkip = std::getenv("IF2_SKIP_MOVIES");
+    if (!curSkip || std::strcmp(curSkip, "0") != 0) {
+        SetEnvDefault("MOVIE_SKIP", "movies/cutscene/v_,movies/cutscene/splash_");
+    }
 
     const std::string hud = get("IF2_HUD");
     if (hud == "0") _putenv_s("UWP_SHOW_FPS", "0");
@@ -120,7 +124,7 @@ int if2_guest_launch(If2GuestLaunchConfig const& cfg, std::string& error_out) {
     SetEnvDefault("PS3_NULL_READ_STACK", "40");
     SetEnvDefault("D3D12_DRED", "0");
     SetEnvDefault("FPS_LOG", "1");
-    SetEnvDefault("GLIGHT_GBUF_GPU", "0");
+    SetEnvDefault("GLIGHT_GBUF_GPU", "1");
     SetEnvDefault("IF2_SKIP_MOVIES", "1");
     if (!cfg.local_state_root.empty()) {
         _putenv_s("IF2_LOCAL_STATE_ROOT", cfg.local_state_root.c_str());

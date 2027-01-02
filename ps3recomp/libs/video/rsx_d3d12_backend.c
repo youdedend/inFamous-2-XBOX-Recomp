@@ -17494,7 +17494,7 @@ static void rf_handoff(u32 fi, double rf0)
         s_tframes++;
         ULONGLONG tnow = GetTickCount64();
         if (s_tt0 == 0) s_tt0 = tnow;
-        if (tnow - s_tt0 >= 1000 && s_d3d.hwnd) {
+        if (tnow - s_tt0 >= 1000) {
             extern char g_rsx_title_base[128];
             char tb[256];
             snprintf(tb, sizeof(tb), "%s | FPS: %.2f | draws: %u | %ux%u",
@@ -17502,7 +17502,7 @@ static void rf_handoff(u32 fi, double rf0)
                      s_tframes * 1000.0 / (double)(tnow - s_tt0),
                      s_dbg_last_draws, s_d3d.width, s_d3d.height);
 #ifndef PS3RECOMP_UWP
-            SetWindowTextA(s_d3d.hwnd, tb);
+            if (s_d3d.hwnd) SetWindowTextA(s_d3d.hwnd, tb);
             /* View > Show FPS: the same figure in the corner of the picture
              * (also in borderless fullscreen, where the title is hidden). */
             rsx_winmenu_fps(s_tframes * 1000.0 / (double)(tnow - s_tt0));

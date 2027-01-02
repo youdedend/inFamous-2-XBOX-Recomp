@@ -233,10 +233,6 @@ std::string ResolveLaunchEbootPath(xbox::ui::ScanResult const& scan,
     };
     if (!scan.readyPath.empty() && !xbox::ui::IsIsoFilename(scan.readyPath))
         push(scan.readyPath);
-    if (!discRoot.empty()) {
-        push(Join(discRoot, "PS3_GAME\\USRDIR\\EBOOT.elf"));
-        push(Join(discRoot, "PS3_GAME\\USRDIR\\EBOOT.ELF"));
-    }
     if (!hdd0Root.empty()) {
         if (!scan.titleId.empty()) {
             push(Join(hdd0Root, "game\\" + scan.titleId + "\\USRDIR\\EBOOT.elf"));
@@ -246,6 +242,10 @@ std::string ResolveLaunchEbootPath(xbox::ui::ScanResult const& scan,
             push(Join(hdd0Root, std::string("game\\") + tid + "\\USRDIR\\EBOOT.elf"));
             push(Join(hdd0Root, std::string("game\\") + tid + "\\USRDIR\\EBOOT.ELF"));
         }
+    }
+    if (!discRoot.empty()) {
+        push(Join(discRoot, "PS3_GAME\\USRDIR\\EBOOT.elf"));
+        push(Join(discRoot, "PS3_GAME\\USRDIR\\EBOOT.ELF"));
     }
     if (!localStateRoot.empty()) {
         push(Join(localStateRoot, "EBOOT.elf"));
