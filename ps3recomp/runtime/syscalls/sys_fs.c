@@ -2,6 +2,14 @@
  * ps3recomp - Filesystem syscalls (implementation)
  */
 
+#if defined(_WIN32) && defined(PS3RECOMP_UWP)
+#  include <winapifamily.h>
+#  if !defined(WINAPI_FAMILY) || WINAPI_FAMILY != WINAPI_FAMILY_APP
+#    undef WINAPI_FAMILY
+#    define WINAPI_FAMILY WINAPI_FAMILY_APP
+#  endif
+#endif
+
 #include "sys_fs.h"
 #include "../../libs/filesystem/edat.h"
 #include "../savestate/ss_core.h"   /* save states: no snapshot with a file open for writing */
