@@ -52,7 +52,11 @@ static void ApplyIf2Settings(std::map<std::string, std::string> const& settings)
     };
     const std::string fps = get("IF2_FPS");
     if (fps == "30") _putenv_s("FPS_CAP", "30");
-    else if (fps == "60") _putenv_s("FPS_CAP", "60");
+    else if (fps == "60" || fps == "uncapped") {
+        _putenv_s("FPS_CAP", "60");
+        _putenv_s("FRAME_LIMIT", "off");
+    }
+    SetEnvDefault("FRAME_LIMIT", "off");
 
     const std::string vsync = get("IF2_VSYNC");
     if (vsync == "0") _putenv_s("PRESENT_SYNC", "0");

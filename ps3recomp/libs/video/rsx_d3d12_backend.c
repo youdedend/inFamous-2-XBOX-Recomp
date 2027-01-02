@@ -8857,6 +8857,86 @@ static u32 tc_level0_bytes(const rsx_tex_layout* tl, u32 w, u32 h)
  * them out (rows 256-byte pitched, subresources 512-byte placed, a
  * block-compressed level's footprint rounded up to whole 4x4 blocks), with no
  * device call. Returns the bytes the upload buffer needs. */
+#ifdef PS3RECOMP_UWP
+/* Software BC1/BC2/BC3 -> RGBA8 decoder for UWP TextureCube uploads.
+ * Workaround for Xbox Series S SraKmd_arden hardware bug where GPU
+ * CopyTextureRegion / placed heaps corrupt multi-slice BC cubemaps. */
+static void uwp_decode_bc_rgba8(u8* dst, u32 dst_pitch, const u8* src, u32 w, u32 h, int bc_type)
+{
+    const u32 bw = (w + 3u) >> 2;
+    const u32 bh = (h + 3u) >> 2;
+    const u32 bsz = (bc_type == 1) ? 8u : 16u;
+    for (u32 by = 0; by < bh; by++) {
+        for (u32 bx = 0; bx < bw; bx++) {
+            const u8* blk = src + ((u64)by * bw + bx) * bsz;
+            const u8* cblk = (bc_type == 1) ? blk : (blk + 8);
+            const u16 c0 = (u16)(cblk[0] | ((u16)cblk[1] << 8));
+            const u16 c1 = (u16)(cblk[2] | ((u16)cblk[3] << 8));
+            u8 pal[4][4];
+            pal[0][0] = (u8)((((c0 >> 11) & 31u) * 255u + 15u) / 31u);
+            pal[0][1] = (u8)((((c0 >>  5) & 63u) * 255u + 31u) / 63u);
+            pal[0][2] = (u8)((((c0      ) & 31u) * 255u + 15u) / 31u);
+            pal[0][3] = 255u;
+            pal[1][0] = (u8)((((c1 >> 11) & 31u) * 255u + 15u) / 31u);
+            pal[1][1] = (u8)((((c1 >>  5) & 63u) * 255u + 31u) / 63u);
+            pal[1][2] = (u8)((((c1      ) & 31u) * 255u + 15u) / 31u);
+            pal[1][3] = 255u;
+            if (bc_type != 1 || c0 > c1) {
+                for (int k = 0; k < 3; k++) {
+                    pal[2][k] = (u8)((2u * pal[0][k] + pal[1][k] + 1u) / 3u);
+                    pal[3][k] = (u8)((pal[0][k] + 2u * pal[1][k] + 1u) / 3u);
+                }
+                pal[2][3] = 255u;
+                pal[3][3] = 255u;
+            } else {
+                for (int k = 0; k < 3; k++) {
+                    pal[2][k] = (u8)((pal[0][k] + pal[1][k]) >> 1);
+                    pal[3][k] = 0u;
+                }
+                pal[2][3] = 255u;
+                pal[3][3] = 0u;
+            }
+            const u32 cidx = (u32)cblk[4] | ((u32)cblk[5] << 8) | ((u32)cblk[6] << 16) | ((u32)cblk[7] << 24);
+            u8 apal[8];
+            u64 aidx = 0;
+            if (bc_type == 3) {
+                apal[0] = blk[0]; apal[1] = blk[1];
+                if (apal[0] > apal[1]) {
+                    for (int k = 1; k <= 6; k++)
+                        apal[k + 1] = (u8)(((7 - k) * apal[0] + k * apal[1] + 3) / 7);
+                } else {
+                    for (int k = 1; k <= 4; k++)
+                        apal[k + 1] = (u8)(((5 - k) * apal[0] + k * apal[1] + 2) / 5);
+                    apal[6] = 0u; apal[7] = 255u;
+                }
+                aidx = (u64)blk[2] | ((u64)blk[3] << 8) | ((u64)blk[4] << 16) |
+                       ((u64)blk[5] << 24) | ((u64)blk[6] << 32) | ((u64)blk[7] << 40);
+            }
+            for (u32 py = 0; py < 4u; py++) {
+                const u32 y = by * 4u + py;
+                if (y >= h) break;
+                u8* row = dst + (u64)y * dst_pitch;
+                for (u32 px = 0; px < 4u; px++) {
+                    const u32 x = bx * 4u + px;
+                    if (x >= w) break;
+                    const u32 bit = py * 4u + px;
+                    const u32 ci = (cidx >> (bit * 2u)) & 3u;
+                    u8 a = pal[ci][3];
+                    if (bc_type == 2) {
+                        const u8 nib = (blk[bit >> 1] >> ((bit & 1u) * 4u)) & 0xFu;
+                        a = (u8)((nib << 4) | nib);
+                    } else if (bc_type == 3) {
+                        a = apal[(aidx >> (bit * 3u)) & 7u];
+                    }
+                    u8* o = row + x * 4u;
+                    o[0] = pal[ci][0]; o[1] = pal[ci][1]; o[2] = pal[ci][2]; o[3] = a;
+                }
+            }
+        }
+    }
+}
+#endif
+
 static u64 tc_footprints(DXGI_FORMAT dxfmt, const rsx_tex_level* lv, u32 nlv, u32 nfaces,
                          D3D12_PLACED_SUBRESOURCE_FOOTPRINT* fp)
 {
@@ -9447,8 +9527,40 @@ tc_reupload:;
      * in the upload buffer, laid out as GetCopyableFootprints would. Its rows
      * hold the DECODED image, sized from dst_row_bytes -- w * bpp is the
      * source row, which is narrower for any format rsx_texture_decode unpacks. */
+    int _uwp_cube_bc = 0;
+#ifdef PS3RECOMP_UWP
+    if (cube && dxt) {
+        static int s_cube_dec = -1;
+        if (s_cube_dec < 0) {
+            const char* e = getenv("UWP_CUBE_DECODE_BC");
+            s_cube_dec = (e && e[0] == '0') ? 0 : 1;
+        }
+        if (s_cube_dec) {
+            if (dxfmt == DXGI_FORMAT_BC1_UNORM)           { _uwp_cube_bc = 1; dxfmt = DXGI_FORMAT_R8G8B8A8_UNORM; }
+            else if (dxfmt == DXGI_FORMAT_BC1_UNORM_SRGB) { _uwp_cube_bc = 1; dxfmt = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB; }
+            else if (dxfmt == DXGI_FORMAT_BC2_UNORM)      { _uwp_cube_bc = 2; dxfmt = DXGI_FORMAT_R8G8B8A8_UNORM; }
+            else if (dxfmt == DXGI_FORMAT_BC2_UNORM_SRGB) { _uwp_cube_bc = 2; dxfmt = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB; }
+            else if (dxfmt == DXGI_FORMAT_BC3_UNORM)      { _uwp_cube_bc = 3; dxfmt = DXGI_FORMAT_R8G8B8A8_UNORM; }
+            else if (dxfmt == DXGI_FORMAT_BC3_UNORM_SRGB) { _uwp_cube_bc = 3; dxfmt = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB; }
+        }
+    }
+#endif
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT _fp[6u * RSX_MAX_TEXTURE_LEVELS];
-    const u64 up_total = tc_footprints(dxfmt, lv, nlv, _nfaces, _fp);
+    u64 up_total = 0;
+    if (_uwp_cube_bc) {
+        D3D12_RESOURCE_DESC _fd = {0};
+        _fd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        _fd.Width = w; _fd.Height = h;
+        _fd.DepthOrArraySize = (UINT16)_nfaces;
+        _fd.MipLevels = (UINT16)nlv;
+        _fd.Format = dxfmt;
+        _fd.SampleDesc.Count = 1;
+        _fd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        s_d3d.device->lpVtbl->GetCopyableFootprints(
+            s_d3d.device, &_fd, 0, _nfaces * nlv, 0, _fp, NULL, NULL, &up_total);
+    } else {
+        up_total = tc_footprints(dxfmt, lv, nlv, _nfaces, _fp);
+    }
     const u32 pitch = _fp[0].Footprint.RowPitch;   /* level 0's, every face */
 
     /* Also recreate when the CUBE-ness changes: a slot holding a 2D texture of
@@ -9473,12 +9585,28 @@ tc_reupload:;
         td.Format = dxfmt; td.SampleDesc.Count = 1;
         td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         const double _ftc0 = FTR_T0();
+#ifdef PS3RECOMP_UWP
+        /* Never place TextureCube in a TEX_PLACED heap on Xbox SraKmd_arden. */
+        HRESULT _tchr = cube ? S_FALSE : tph_create(&td, &t->res, &t->ph, &t->poff, &t->plen);
+#else
         HRESULT _tchr = tph_create(&td, &t->res, &t->ph, &t->poff, &t->plen);   /* ST1 TEX_PLACED */
-        if (_tchr == S_FALSE)
+#endif
+        if (_tchr == S_FALSE) {
+            td.Alignment = 0;
             _tchr = s_d3d.device->lpVtbl->CreateCommittedResource(
                 s_d3d.device, &hp, D3D12_HEAP_FLAG_NONE, &td,
                 D3D12_RESOURCE_STATE_COPY_DEST, NULL,
                 &IID_ID3D12Resource, (void**)&t->res);
+        }
+#ifdef PS3RECOMP_UWP
+        if (cube && SUCCEEDED(_tchr)) {
+            static int s_cube_log = 0;
+            if (s_cube_log++ < 8) {
+                fprintf(stderr, "[CUBEMAP] %ux%u rsx_fmt=0x%02X -> dxfmt=%d mips=%u placed=%d decoded_bc=%d\n",
+                        w, h, (unsigned)fmt, (int)dxfmt, nlv, (t->ph >= 0) ? 1 : 0, _uwp_cube_bc);
+            }
+        }
+#endif
         FTR_ADD(tex_cr, _ftc0); FTR_INC(tex_cr_n);
         if (FAILED(_tchr)) {
             { static int n = 0; if (n++ < 8)
@@ -9543,6 +9671,11 @@ tc_reupload:;
      * it by calling this rather than porting the loops again. Level 0 here
      * (lv[0].tl: tl, plus a LINEAR texture's pitch); the levels below it
      * after the level-0 diagnostics, at the end of this face. */
+#ifdef PS3RECOMP_UWP
+    if (_uwp_cube_bc) {
+        uwp_decode_bc_rgba8(mapped, pitch, tc_fz_src(&fzs, off, lv[0].tl.face_bytes), w, h, _uwp_cube_bc);
+    } else
+#endif
     rsx_texture_decode(mapped, pitch, tc_fz_src(&fzs, off, lv[0].tl.face_bytes), w, h, &lv[0].tl,
                        rsx_texture_argb_is_rgba());
 
@@ -9809,6 +9942,13 @@ tc_reupload:;
      * within itself; DXT levels below 4 texels are whole blocks). */
     for (u32 _m = 1; _m < nlv; _m++) {
         const D3D12_PLACED_SUBRESOURCE_FOOTPRINT* _lp = &_fp[_f * nlv + _m];
+#ifdef PS3RECOMP_UWP
+        if (_uwp_cube_bc) {
+            uwp_decode_bc_rgba8(_map0 + _lp->Offset, _lp->Footprint.RowPitch,
+                                tc_fz_src(&fzs, off + lv[_m].offset, lv[_m].tl.face_bytes),
+                                lv[_m].w, lv[_m].h, _uwp_cube_bc);
+        } else
+#endif
         rsx_texture_decode(_map0 + _lp->Offset, _lp->Footprint.RowPitch,
                            tc_fz_src(&fzs, off + lv[_m].offset, lv[_m].tl.face_bytes),
                            lv[_m].w, lv[_m].h, &lv[_m].tl, rsx_texture_argb_is_rgba());

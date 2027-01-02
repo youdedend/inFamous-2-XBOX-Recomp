@@ -3120,6 +3120,11 @@ static void pace_parse(void)
 {
     if (s_pace_mode >= 0) return;
     s_pace_mode = 0;
+#ifdef PS3RECOMP_UWP
+    /* dwmapi.dll is unavailable on UWP; keep frame pacing disabled so
+     * options.ini frame_pacing=auto never forces PRESENT_LATENCY=1 or 30/12.6 FPS. */
+    return;
+#endif
     const char* e = getenv("FRAME_LIMIT");
     static char sv[32];
     if (!e || !*e) {                     /* the settings store's frame_pacing (options menu; restart) */
@@ -3147,7 +3152,7 @@ static void pace_parse(void)
 /* The backend asks at swap-chain creation (one queued frame when pacing). */
 int cellGcm_frame_limit_on(void) { pace_parse(); return s_pace_mode > 0; }
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(PS3RECOMP_UWP)
 #include <dwmapi.h>
 typedef HRESULT (WINAPI *pace_dwm_fn)(HWND, DWM_TIMING_INFO*);
 /* The last vblank and the refresh period (QPC ticks); 0 when DWM has none. */
@@ -3165,6 +3170,8 @@ static int pace_vblank(LONGLONG* vb, LONGLONG* per)
     *vb = (LONGLONG)ti.qpcVBlank; *per = (LONGLONG)ti.qpcRefreshPeriod;
     return 1;
 }
+#elif defined(_WIN32)
+static int pace_vblank(LONGLONG* vb, LONGLONG* per) { (void)vb; (void)per; return 0; }
 #endif
 
 static void gcm_vsync_pace(void)
