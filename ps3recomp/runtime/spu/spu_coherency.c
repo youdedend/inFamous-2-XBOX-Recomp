@@ -54,7 +54,13 @@ void spu_lockline_lock(void)
         } while (g_lockline);
     }
 }
-void spu_lockline_unlock(void) { _InterlockedExchange(&g_lockline, 0); }
+void spu_lockline_unlock(void)
+{
+    /* Plain release store on x86-64: x86-64 stores already have release
+     * semantics, avoiding the expensive LOCK XCHG on every unlock. */
+    _ReadWriteBarrier();
+    g_lockline = 0;
+}
 #else
 #include <stdatomic.h>
 static atomic_flag g_lockline = ATOMIC_FLAG_INIT;
@@ -125,10 +131,12 @@ void spu_coh_ppu_atomic_note(uint32_t ea)
     s_ppu_atom_armed = 1;
 }
 
+extern volatile long g_ppu_resv_ctx_count;
+
 void spu_coh_break_ppu(uint32_t ea, uint32_t len)
 {
     void (*hook)(uint64_t, uint64_t) = g_spu_ppu_resv_break_hook;
-    if (!hook || !len || !s_ppu_atom_armed) return;
+    if (!hook || !len || !s_ppu_atom_armed || g_ppu_resv_ctx_count == 0) return;
     const uint64_t lo = (uint64_t)(ea & ~127u);
     const uint64_t hi = ((uint64_t)ea + len + 127u) & ~(uint64_t)127u;
     /* Any marked line in [lo, min(hi, 4 GB))? Tested a bitmap byte (eight

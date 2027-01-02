@@ -70,6 +70,9 @@ inline const std::vector<If2Field>& If2Fields() {
         f.push_back({"IF2_SKIP_MOVIES", "Skip Intro/Cutscene Movies", "1",
             "Skip splash and cutscene BIK movies (movies/cutscene/v_*, splash_*).", true,
             {{"1", "ON (Default)"}, {"0", "OFF"}}});
+        f.push_back({"IF2_LOD_QUALITY", "LOD Quality", "auto",
+            "Level-of-detail quality tuning for Series S (auto/low/med/high).", true,
+            {{"auto", "Auto (Default)"}, {"low", "Low"}, {"med", "Medium"}, {"high", "High"}}});
         return f;
     }();
     return fields;

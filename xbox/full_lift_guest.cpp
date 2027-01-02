@@ -96,6 +96,11 @@ static void ApplyIf2Settings(std::map<std::string, std::string> const& settings)
     const std::string hud = get("IF2_HUD");
     if (hud == "0") _putenv_s("UWP_SHOW_FPS", "0");
     else if (hud == "1" || hud == "2") _putenv_s("UWP_SHOW_FPS", "1");
+
+    const std::string lodQuality = get("IF2_LOD_QUALITY");
+    if (lodQuality == "auto" || lodQuality == "low" || lodQuality == "med" || lodQuality == "high") {
+        _putenv_s("IF2_LOD_QUALITY", lodQuality.c_str());
+    }
 }
 
 int if2_guest_launch(If2GuestLaunchConfig const& cfg, std::string& error_out) {

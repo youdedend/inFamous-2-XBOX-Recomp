@@ -643,8 +643,8 @@ public:
     /* Unified Settings rows: ten IF2 INI options, one live deadzone,
      * then folder/reset/language. Every index derives from these counts. */
     static constexpr int kGraphicsRowCount = 6;
-    static constexpr int kGameRowCount = 7;
-    static constexpr int kEngineRowCount = kGraphicsRowCount + kGameRowCount;   /* thirteen if2.ini rows */
+    static constexpr int kGameRowCount = 8;
+    static constexpr int kEngineRowCount = kGraphicsRowCount + kGameRowCount;   /* fourteen if2.ini rows */
     static constexpr int kControlsRowCount = 1;
     static constexpr int kBootStorageRowCount = 3;
     static constexpr int kTotalSettingsRows = kEngineRowCount + kControlsRowCount + kBootStorageRowCount;
