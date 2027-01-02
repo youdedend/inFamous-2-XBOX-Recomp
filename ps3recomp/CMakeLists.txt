@@ -158,7 +158,7 @@ target_include_directories(ps3recomp_runtime PRIVATE
 
 # Platform-specific link libraries
 if(PS3RECOMP_UWP)
-    target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_UWP)
+    target_compile_definitions(ps3recomp_runtime PUBLIC PS3RECOMP_UWP PPU_VM_INLINE_LIFTED=1)
     target_include_directories(ps3recomp_runtime PRIVATE
         "${CMAKE_SOURCE_DIR}/xbox/uwp_include"
         "${CMAKE_SOURCE_DIR}/xbox"

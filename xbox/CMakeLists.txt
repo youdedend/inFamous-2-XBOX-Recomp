@@ -386,7 +386,8 @@ else()
     target_compile_options(InFamous2Recomp PRIVATE
         /EHsc /arch:AVX2 /clang:-ffp-contract=off)
     set_source_files_properties(${_if2_ppu_sources} ${_if2_libsre_lifted} PROPERTIES
-        COMPILE_OPTIONS "/w;/bigobj;/clang:-O3;/arch:AVX2;/clang:-mtune=znver2;/clang:-fno-math-errno;/clang:-ffp-contract=off")
+        COMPILE_DEFINITIONS "PPU_VM_INLINE=1;PPU_VM_INLINE_WRITES=0"
+        COMPILE_OPTIONS "/w;/bigobj;/clang:-O3;/arch:AVX2;/clang:-mtune=znver2;/clang:-fno-math-errno;/clang:-ffp-contract=off;/FI${_if2_ps3recomp}/runtime/ppu/ppu_vm_inline.h;/GS-;/Zc:tlsGuards-")
     set(_if2_native_spu_accels
         "${_if2_root}/src/if2_bsp_native.c"
         "${_if2_root}/src/if2_cull_native.c"
@@ -394,13 +395,13 @@ else()
         "${_if2_root}/src/if2_rlist_native.c"
         "${_if2_root}/src/if2_scene_native.c")
     set_source_files_properties(${_if2_native_spu_accels} PROPERTIES
-        COMPILE_OPTIONS "/w;/clang:-O3;/arch:AVX2;/clang:-mtune=znver2;/clang:-fno-math-errno;/clang:-ffp-contract=off")
+        COMPILE_OPTIONS "/w;/clang:-O3;/arch:AVX2;/clang:-mtune=znver2;/clang:-fno-math-errno;/clang:-ffp-contract=off;/GS-;/Zc:tlsGuards-")
     ps3recomp_apply_spu_isa(${_if2_native_spu_accels})
     if(_if2_spu_all)
         set_source_files_properties(${_if2_spu_all} PROPERTIES
             INCLUDE_DIRECTORIES "${_if2_ps3recomp}/runtime/spu"
             COMPILE_DEFINITIONS SPU_USE_DISPATCH_MT
-            COMPILE_OPTIONS "/w;/bigobj;/clang:-O3;/arch:AVX2;/clang:-mtune=znver2;/clang:-fno-math-errno;/clang:-ffp-contract=off")
+            COMPILE_OPTIONS "/w;/bigobj;/clang:-O3;/arch:AVX2;/clang:-mtune=znver2;/clang:-fno-math-errno;/clang:-ffp-contract=off;/GS-;/Zc:tlsGuards-")
         ps3recomp_apply_spu_isa(${_if2_spu_all})
     endif()
     target_link_directories(InFamous2Recomp BEFORE PRIVATE "${IF2_VC_STORE_LIBDIR}")
