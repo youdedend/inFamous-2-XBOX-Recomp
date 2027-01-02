@@ -34,6 +34,9 @@
 #include "ppu_recomp.h"
 #include "ps3emu/milestone.h"   /* ps3_ms / ps3_msf -- boot milestone log */     /* ppu_context, func decls, ppu_recomp_register */
 #include "../memory/vm.h"   /* vm_commit -- sys_mmapper_search_and_map maps for real */
+#ifdef PS3RECOMP_UWP
+#  include "uwp_fs.h"
+#endif
 #include "../platform/win32_compat.h"      /* Win32 types, interlocked ops, Sleep/QPC on POSIX */
 #include "../platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
 #include "../savestate/ss_core.h"   /* save-state safepoint S1, census hooks, main's root (P0) */
@@ -931,6 +934,7 @@ extern "C" PPU_THREAD_LOCAL ppu_context* g_active_ctx;   /* fwd (defined below) 
 #define PPU_RESV_INVALID 0x100000000ull   /* out of (uint32_t) ea range */
 static ppu_context* g_resv_ctxs[PPU_RESV_MAX];
 static volatile LONG g_resv_ctx_n = 0;
+extern "C" volatile long g_ppu_resv_ctx_count = 0;
 /* Sharded by address: a single global lock convoyed all stwcx (workers spinning
  * on a descheduled holder -> loader too slow to finish jobs). Shard by the
  * 16-byte-block of ea so unrelated structures never serialize; same-structure
@@ -963,7 +967,10 @@ extern "C" void ppu_resv_register(ppu_context* c)
     { long n = g_resv_ctx_n; if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
       for (long k = 0; k < n; k++) if (g_resv_ctxs[k] == c) return; }
     long i = _InterlockedExchangeAdd(&g_resv_ctx_n, 1);
-    if (i < PPU_RESV_MAX) g_resv_ctxs[i] = c;
+    if (i < PPU_RESV_MAX) {
+        g_resv_ctxs[i] = c;
+        _InterlockedIncrement(&g_ppu_resv_ctx_count);
+    }
 }
 
 /* An SPU wrote the lines [lo, hi): every PPU reservation in them is lost, as
@@ -974,6 +981,7 @@ extern "C" void ppu_resv_register(ppu_context* c)
  * survives. reserve_addr 0 is "none" (the lifted stwcx. clears it). */
 extern "C" void ppu_resv_break_line_range(uint64_t lo, uint64_t hi)
 {
+    if (g_ppu_resv_ctx_count == 0) return;
     long n = g_resv_ctx_n; if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
     for (long i = 0; i < n; i++) {
         ppu_context* c = g_resv_ctxs[i];
@@ -2559,8 +2567,11 @@ typedef void (*ppu_fn)(ppu_context*);
 #define PPU_HASH_SIZE (1u << PPU_HASH_BITS)
 #define PPU_HASH_MASK (PPU_HASH_SIZE - 1)
 
-static uint32_t g_addr[PPU_HASH_SIZE];
-static ppu_fn   g_fn[PPU_HASH_SIZE];
+struct PpuFnEntry {
+    uint32_t addr;
+    ppu_fn   fn;
+};
+static PpuFnEntry g_fn_tab[PPU_HASH_SIZE];
 static uint32_t g_fn_count = 0;
 
 extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
@@ -2570,8 +2581,8 @@ extern "C" void ppu_register_function(uint64_t addr, ppu_fn fn)
     /* Bounded probe: never loop past the whole table. A full table (function
      * count >= PPU_HASH_SIZE) would otherwise spin forever here at startup. */
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
-        if (g_fn[i] == nullptr) { g_addr[i] = a; g_fn[i] = fn; g_fn_count++; return; }
-        if (g_addr[i] == a) { g_fn[i] = fn; return; }   /* overwrite */
+        if (g_fn_tab[i].fn == nullptr) { g_fn_tab[i].addr = a; g_fn_tab[i].fn = fn; g_fn_count++; return; }
+        if (g_fn_tab[i].addr == a) { g_fn_tab[i].fn = fn; return; }   /* overwrite */
         i = (i + 1) & PPU_HASH_MASK;
     }
     static int warned = 0;
@@ -2591,7 +2602,7 @@ extern "C" uint32_t ppu_prof_resolve_host(void* ra)
 {
     if (!g_inv_n) {
         for (uint32_t i = 0; i < PPU_HASH_SIZE; i++)
-            if (g_fn[i]) { g_inv[g_inv_n].host = (void*)g_fn[i]; g_inv[g_inv_n].guest = g_addr[i]; g_inv_n++; }
+            if (g_fn_tab[i].fn) { g_inv[g_inv_n].host = (void*)g_fn_tab[i].fn; g_inv[g_inv_n].guest = g_fn_tab[i].addr; g_inv_n++; }
         /* insertion-sort-free: qsort by host ptr */
         qsort(g_inv, g_inv_n, sizeof(g_inv[0]),
               [](const void* a, const void* b) -> int {
@@ -2612,8 +2623,8 @@ static ppu_fn ppu_lookup(uint32_t a)
 {
     uint32_t i = (a * 2654435761u) & PPU_HASH_MASK;
     for (uint32_t probes = 0; probes < PPU_HASH_SIZE; probes++) {
-        if (g_fn[i] == nullptr) return nullptr;
-        if (g_addr[i] == a) return g_fn[i];
+        if (g_fn_tab[i].fn == nullptr) return nullptr;
+        if (g_fn_tab[i].addr == a) return g_fn_tab[i].fn;
         i = (i + 1) & PPU_HASH_MASK;
     }
     return nullptr;
@@ -2945,8 +2956,38 @@ static void icall_hist(ppu_context* ctx, uint32_t tgt, int phase)
     ReleaseSRWLockExclusive(&lk);
 }
 
+#define PPU_ICACHE_BITS 12
+#define PPU_ICACHE_SIZE (1u << PPU_ICACHE_BITS)
+#define PPU_ICACHE_MASK (PPU_ICACHE_SIZE - 1u)
+static PPU_THREAD_LOCAL PpuFnEntry t_icache[PPU_ICACHE_SIZE];
+
 extern "C" void ps3_indirect_call(ppu_context* ctx)
 {
+    static int s_diag = -1;
+    if (s_diag < 0) {
+        s_diag = (getenv("PPU_CSCHECK") || getenv("PS3_ICALL_GATE") ||
+                  getenv("BCTRL_RING") || getenv("PS3_BREADCRUMB") ||
+                  getenv("PPU_TOCWATCH") || getenv("PS3_CALLTRACE")) ? 1 : 0;
+    }
+    if (__builtin_expect(!s_diag, 1)) {
+        const uint32_t addr = (uint32_t)ctx->ctr;
+        const uint32_t slot = (addr * 2654435761u) >> (32 - PPU_ICACHE_BITS);
+        PpuFnEntry* e = &t_icache[slot];
+        ppu_fn fn = (e->addr == addr) ? e->fn : nullptr;
+        if (__builtin_expect(fn != nullptr, 1)) {
+            if (g_active_ctx != ctx) g_active_ctx = ctx;
+            fn(ctx);
+            return;
+        }
+        fn = ppu_lookup(addr);
+        if (__builtin_expect(fn != nullptr, 1)) {
+            e->addr = addr;
+            e->fn = fn;
+            if (g_active_ctx != ctx) g_active_ctx = ctx;
+            fn(ctx);
+            return;
+        }
+    }
     static int on = -1;
     if (on < 0) on = getenv("PPU_CSCHECK") ? 1 : 0;
     { static int hg = -1; if (hg < 0) hg = getenv("PS3_ICALL_GATE") ? 1 : 0;
@@ -2974,7 +3015,7 @@ extern "C" void ps3_indirect_call(ppu_context* ctx)
 
 static void ps3_indirect_call_impl(ppu_context* ctx)
 {
-    g_active_ctx = ctx;
+    if (g_active_ctx != ctx) g_active_ctx = ctx;
     /* BCTRL_RING=1: keep the last N indirect-call targets per thread, and let
      * anything that can name a moment dump them. A render path built out of
      * function pointers and vtables -- a scene graph -- cannot be mapped from
@@ -3967,6 +4008,14 @@ extern "C" uint32_t ppu_load_elf(const char* path)
                     i, (unsigned long long)p_vaddr, (unsigned long long)p_memsz, ppu_vm_size);
             continue;
         }
+#ifdef PS3RECOMP_UWP
+        if (vm_commit((uint32_t)p_vaddr, (uint32_t)p_memsz) != CELL_OK) {
+            fprintf(stderr, "[ppu] segment %u vm_commit 0x%08X+0x%X failed\n",
+                    i, (uint32_t)p_vaddr, (uint32_t)p_memsz);
+            free(file);
+            return 0;
+        }
+#endif
         memcpy(vm_base + (uint32_t)p_vaddr, file + p_offset, (size_t)p_filesz);
         if (p_memsz > p_filesz)
             memset(vm_base + (uint32_t)p_vaddr + (uint32_t)p_filesz, 0, (size_t)(p_memsz - p_filesz));
@@ -4168,11 +4217,11 @@ static uint32_t ppu_ss_func_start(uint32_t a)
 {
     if (!s_ss_fn_sorted) {
         uint32_t n = 0;
-        for (uint32_t i = 0; i < PPU_HASH_SIZE; i++) if (g_fn[i]) n++;
+        for (uint32_t i = 0; i < PPU_HASH_SIZE; i++) if (g_fn_tab[i].fn) n++;
         uint32_t* v = (uint32_t*)malloc((n ? n : 1) * sizeof(uint32_t));
         if (!v) return 0;
         n = 0;
-        for (uint32_t i = 0; i < PPU_HASH_SIZE; i++) if (g_fn[i]) v[n++] = g_addr[i];
+        for (uint32_t i = 0; i < PPU_HASH_SIZE; i++) if (g_fn_tab[i].fn) v[n++] = g_fn_tab[i].addr;
         qsort(v, n, sizeof *v, [](const void* x, const void* y) -> int {
             const uint32_t p = *(const uint32_t*)x, q = *(const uint32_t*)y;
             return p < q ? -1 : (p > q ? 1 : 0); });

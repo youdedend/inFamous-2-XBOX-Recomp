@@ -252,10 +252,14 @@ static void ctx_text(char* out, size_t n, long sig, double sig_t, double t, int 
 
 static int window_is_ours(void)
 {
+#ifdef PS3RECOMP_UWP
+    return 1;
+#else
     HWND f = GetForegroundWindow();
     DWORD pid = 0;
     if (f) GetWindowThreadProcessId(f, &pid);
     return pid == GetCurrentProcessId();
+#endif
 }
 
 /* ------------------------------------------------------------------ the render thread */
@@ -624,7 +628,13 @@ static void cpu_text(char* out, size_t n)
         }
     }
     free(buf);
+#ifdef PS3RECOMP_UWP
+    SYSTEM_INFO si_cpu;
+    GetNativeSystemInfo(&si_cpu);
+    const DWORD threads = si_cpu.dwNumberOfProcessors ? si_cpu.dwNumberOfProcessors : 1;
+#else
     const DWORD threads = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#endif
     if (hybrid) snprintf(out, n, "%s (%u cores: %u performance + %u efficiency, %lu threads)", b[0] ? b : "unknown CPU",
                          cores, cores - effc, effc, (unsigned long)threads);
     else snprintf(out, n, "%s (%u cores, %lu threads)", b[0] ? b : "unknown CPU", cores, (unsigned long)threads);
@@ -659,11 +669,15 @@ static void gpu_text(char* out, size_t n)
 
 static void display_text(char* out, size_t n)
 {
+#ifdef PS3RECOMP_UWP
+    snprintf(out, n, "CoreWindow (Xbox UWP)");
+#else
     DEVMODEW dm; memset(&dm, 0, sizeof dm); dm.dmSize = sizeof dm;
     if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &dm))
         snprintf(out, n, "%lux%lu at %lu Hz (the main monitor)", (unsigned long)dm.dmPelsWidth,
                  (unsigned long)dm.dmPelsHeight, (unsigned long)dm.dmDisplayFrequency);
     else snprintf(out, n, "unknown");
+#endif
 }
 
 static void settings_lines(void)
@@ -770,7 +784,14 @@ static void sample_minute(char* out, size_t n)
         const ULONG64 cpu = ((ULONG64)kt.dwHighDateTime << 32 | kt.dwLowDateTime) + ((ULONG64)ut.dwHighDateTime << 32 | ut.dwLowDateTime);
         const ULONG64 wall = (ULONG64)now.dwHighDateTime << 32 | now.dwLowDateTime;
         if (W.wall_last && wall > W.wall_last) {
-            const double pct = 100.0 * (double)(cpu - W.cpu_last) / ((double)(wall - W.wall_last) * GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
+#ifdef PS3RECOMP_UWP
+            SYSTEM_INFO si_m;
+            GetNativeSystemInfo(&si_m);
+            const DWORD ncpus = si_m.dwNumberOfProcessors ? si_m.dwNumberOfProcessors : 1;
+#else
+            const DWORD ncpus = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+#endif
+            const double pct = 100.0 * (double)(cpu - W.cpu_last) / ((double)(wall - W.wall_last) * ncpus);
             apf(out, n, &k, " | cpu %.0f%%", pct);
         }
         W.cpu_last = cpu; W.wall_last = wall;

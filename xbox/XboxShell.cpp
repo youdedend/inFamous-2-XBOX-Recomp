@@ -9,6 +9,9 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#if defined(_WIN32) && defined(PS3RECOMP_UWP) && !defined(WINAPI_FAMILY)
+#define WINAPI_FAMILY WINAPI_FAMILY_APP
+#endif
 
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -23,6 +26,8 @@
 
 #include <windows.h>
 #include <fileapifromapp.h>
+
+#include "../ps3recomp/runtime/ppu/ppu_iso.h"
 
 #include <algorithm>
 #include <atomic>
@@ -42,7 +47,7 @@
 #include <utility>
 #include <vector>
 
-#include "dryrun_guest.h"
+#include "guest_runner.h"
 #include "if2_boot_log.h"
 #include "if2_graphics.h"
 #include "if2_gamepad_bridge.h"
@@ -141,6 +146,35 @@ bool ReadBytes(std::wstring const& path, std::vector<uint8_t>& output, size_t ca
     return ok;
 }
 
+bool ReadPrefix(std::wstring const& path, std::vector<uint8_t>& output, size_t maxBytes) {
+    output.clear();
+    CREATEFILE2_EXTENDED_PARAMETERS params{};
+    params.dwSize = sizeof params;
+    params.dwFileAttributes = FILE_ATTRIBUTE_NORMAL;
+    HANDLE file = CreateFile2FromAppW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_EXISTING, &params);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER length{};
+    bool ok = GetFileSizeEx(file, &length) != 0 && length.QuadPart >= 0;
+    if (ok) {
+        const size_t want = (size_t)std::min<uint64_t>((uint64_t)length.QuadPart, (uint64_t)maxBytes);
+        output.resize(want);
+        size_t at = 0;
+        while (at < output.size()) {
+            DWORD got = 0;
+            const DWORD chunk = (DWORD)std::min<size_t>(output.size() - at, 0x40000000u);
+            if (!ReadFile(file, output.data() + at, chunk, &got, nullptr) || got == 0) {
+                ok = false;
+                break;
+            }
+            at += got;
+        }
+    }
+    CloseHandle(file);
+    if (!ok) output.clear();
+    return ok;
+}
+
 bool ReadText(std::wstring const& path, std::string& output, size_t cap = 4 * 1024 * 1024) {
     std::vector<uint8_t> bytes;
     if (!ReadBytes(path, bytes, cap)) return false;
@@ -157,6 +191,88 @@ std::string ReadTitleId(std::wstring const& path) {
     std::vector<uint8_t> bytes;
     if (!ReadBytes(path, bytes, 1024 * 1024)) return {};
     return xbox::if2::If2ParseTitleId(bytes.data(), bytes.size());
+}
+
+std::string ReadIsoTitleId(std::string const& isoPath) {
+    ppu_iso iso;
+    std::memset(&iso, 0, sizeof iso);
+    std::string id;
+    const int rc = ppu_iso_open_file(&iso, isoPath.c_str(), nullptr);
+    if (rc == 0) {
+        const ppu_iso_entry* e = ppu_iso_find(&iso, "/PS3_GAME/PARAM.SFO");
+        if (e && e->size > 0 && e->size <= 1024 * 1024) {
+            std::vector<uint8_t> buf((size_t)e->size);
+            const int64_t n = ppu_iso_read(&iso, e, 0, buf.data(), (size_t)e->size);
+            if (n > 0) id = xbox::if2::If2ParseTitleId(buf.data(), (size_t)n);
+        }
+    } else if (rc == PPU_ISO_ERR_NEED_KEY) {
+        if2_boot_log_write(("ISO: NEED_KEY (encrypted ISO without matching .dkey): " + isoPath).c_str());
+    }
+    ppu_iso_close(&iso);
+    return id;
+}
+
+bool HasValidPpu64ElfMagic(std::string const& path) {
+    if (path.empty()) return false;
+    std::vector<uint8_t> magic;
+    if (!ReadPrefix(Widen(path), magic, 20)) return false;
+    return xbox::ui::ClassifyMagic(magic.data(), magic.size()) == xbox::ui::EbootVerdict::ValidElf;
+}
+
+std::string DirnameOf(std::string const& path) {
+    const size_t slash = path.find_last_of("\\/");
+    if (slash == std::string::npos) return {};
+    return xbox::ui::NormalizeFolderPath(path.substr(0, slash));
+}
+
+std::string ResolveLaunchEbootPath(xbox::ui::ScanResult const& scan,
+                                   std::string const& discRoot,
+                                   std::string const& hdd0Root,
+                                   std::string const& localStateRoot,
+                                   std::string const& installedLocation) {
+    if (!installedLocation.empty()) {
+        const std::string bundled = Join(installedLocation, "EBOOT.elf");
+        if (HasValidPpu64ElfMagic(bundled)) return bundled;
+    }
+    std::vector<std::string> candidates;
+    auto push = [&](std::string p) {
+        if (!p.empty() && std::find(candidates.begin(), candidates.end(), p) == candidates.end())
+            candidates.push_back(std::move(p));
+    };
+    if (!scan.readyPath.empty() && !xbox::ui::IsIsoFilename(scan.readyPath))
+        push(scan.readyPath);
+    if (!hdd0Root.empty()) {
+        if (!scan.titleId.empty()) {
+            push(Join(hdd0Root, "game\\" + scan.titleId + "\\USRDIR\\EBOOT.elf"));
+            push(Join(hdd0Root, "game\\" + scan.titleId + "\\USRDIR\\EBOOT.ELF"));
+        }
+        for (const char* tid : {"BCUS98125", "BCES01143", "BCES01144"}) {
+            push(Join(hdd0Root, std::string("game\\") + tid + "\\USRDIR\\EBOOT.elf"));
+            push(Join(hdd0Root, std::string("game\\") + tid + "\\USRDIR\\EBOOT.ELF"));
+        }
+    }
+    if (!discRoot.empty()) {
+        push(Join(discRoot, "PS3_GAME\\USRDIR\\EBOOT.elf"));
+        push(Join(discRoot, "PS3_GAME\\USRDIR\\EBOOT.ELF"));
+    }
+    if (!localStateRoot.empty()) {
+        push(Join(localStateRoot, "EBOOT.elf"));
+        push(Join(localStateRoot, "EBOOT.ELF"));
+    }
+    if (!scan.isoPath.empty()) {
+        const std::string isoDir = DirnameOf(scan.isoPath);
+        if (!isoDir.empty()) {
+            push(Join(isoDir, "EBOOT.elf"));
+            push(Join(isoDir, "EBOOT.ELF"));
+        }
+    }
+    for (auto const& c : candidates) {
+        if (HasValidPpu64ElfMagic(c)) return c;
+    }
+    for (auto const& c : candidates) {
+        if2_boot_log_write(("Launch: EBOOT.elf candidate rejected: " + c).c_str());
+    }
+    return {};
 }
 
 struct BootLog {
@@ -177,7 +293,9 @@ struct BootLog {
         handle_ = CreateFile2FromAppW(path_.c_str(), FILE_APPEND_DATA | FILE_GENERIC_WRITE,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OPEN_ALWAYS, nullptr);
         if (handle_ != INVALID_HANDLE_VALUE) {
-            WriteLocked("=== inFAMOUS 2 Xbox dry-run session ===\r\n");
+            WriteLocked(if2_guest_is_full_lift()
+                ? "=== inFAMOUS 2 Xbox full-lift session ===\r\n"
+                : "=== inFAMOUS 2 Xbox dry-run session ===\r\n");
             for (auto const& line : pending_) WriteLocked(line + "\r\n");
             pending_.clear();
         }
@@ -376,6 +494,14 @@ struct XboxShell : winrt::implements<XboxShell, IFrameworkViewSource, IFramework
                 if (m_window) m_window.Dispatcher().ProcessEvents(
                     winrt::Windows::UI::Core::CoreProcessEventsOption::ProcessAllIfPresent);
                 if (m_suspended.load()) { Sleep(50); continue; }
+                if (m_guestRunning.load()) {
+                    // One-way handoff: guest owns CoreWindow swapchain. Keep
+                    // pumping CoreWindow events and feeding Windows::Gaming::Input
+                    // into pad_uwp until the user closes the app via Xbox Guide.
+                    (void)if2_uwp_poll_gamepads((float)m_ui.settings().deadzone);
+                    Sleep(4);
+                    continue;
+                }
                 ApplyMemoryLimit();
 
                 if (!m_graphicsReady.load() || !m_overlay.Ready()) {
@@ -418,10 +544,13 @@ struct XboxShell : winrt::implements<XboxShell, IFrameworkViewSource, IFramework
                     m_ui.SetLogTail(BootLog::Instance().Tail());
                     m_lastLogMs = now;
                 }
+                if (m_guestRunning.load()) continue;
                 std::string error;
                 if (!m_overlay.DrawFrame(m_ui, now, error)) {
-                    Log("XboxShell: frame failed: %s", error.c_str());
-                    m_ui.SetLaunchError(error);
+                    if (!m_guestRunning.load()) {
+                        Log("XboxShell: frame failed: %s", error.c_str());
+                        m_ui.SetLaunchError(error);
+                    }
                     Sleep(16);
                 }
             }
@@ -508,9 +637,16 @@ private:
                     const uint64_t limit = winrt::Windows::System::MemoryManager::AppMemoryUsageLimit();
                     m_memoryUsageMiB.store((uint32_t)(usage >> 20));
                     m_memoryLimitMiB.store(limit >> 20);
-                    if ((m_samples++ % 10) == 0)
-                        Log("Telemetry: commit=%u MiB limit=%llu MiB; no guest runtime linked",
-                            m_memoryUsageMiB.load(), (unsigned long long)(limit >> 20));
+                    if ((m_samples++ % 10) == 0) {
+                        if (if2_guest_is_full_lift()) {
+                            Log("Telemetry: commit=%u MiB limit=%llu MiB; full-lift (%llu lifted functions)",
+                                m_memoryUsageMiB.load(), (unsigned long long)(limit >> 20),
+                                (unsigned long long)if2_guest_lifted_count());
+                        } else {
+                            Log("Telemetry: commit=%u MiB limit=%llu MiB; no guest runtime linked",
+                                m_memoryUsageMiB.load(), (unsigned long long)(limit >> 20));
+                        }
+                    }
                 } catch (winrt::hresult_error const& e) {
                     Log("Telemetry: memory query failed 0x%08X", (unsigned)e.code().value);
                     break;
@@ -625,7 +761,7 @@ private:
 
         for (auto const& path : xbox::ui::ResolveEbootPathsForFolder(root)) {
             std::vector<uint8_t> magic;
-            if (!ReadBytes(Widen(path), magic, 20)) continue;
+            if (!ReadPrefix(Widen(path), magic, 20)) continue;
             xbox::ui::EbootCandidate candidate;
             candidate.path = path;
             candidate.storageRoot = xbox::ui::NormalizeFolderPath(root);
@@ -660,7 +796,16 @@ private:
         for (auto const& entry : entries) {
             if (entry.directory) continue;
             if (!xbox::ui::IsIsoFilename(Narrow(entry.name))) continue;
-            auto candidate = xbox::ui::If2IsoCandidate(Narrow(entry.path));
+            const std::string isoPath = Narrow(entry.path);
+            auto candidate = xbox::ui::If2IsoCandidate(isoPath);
+            if (candidate.verdict != xbox::ui::EbootVerdict::ValidIso) {
+                const std::string isoId = ReadIsoTitleId(isoPath);
+                if (xbox::ui::If2TitleIdSupported(isoId)) {
+                    candidate.titleId = isoId;
+                    candidate.verdict = xbox::ui::EbootVerdict::ValidIso;
+                    candidate.note = "Supported ISO candidate (PARAM.SFO verified)";
+                }
+            }
             candidate.storageRoot = xbox::ui::NormalizeFolderPath(root);
             scan.candidates.push_back(std::move(candidate));
         }
@@ -736,16 +881,19 @@ private:
         const auto entries = ListDirectory(Widen(path), accessible, &listError);
         std::vector<xbox::ui::BrowserEntry> modelEntries;
         for (auto const& entry : entries) {
+            const std::string name = Narrow(entry.name);
+            if (!entry.directory && !xbox::ui::IsIsoFilename(name)) continue;
             xbox::ui::BrowserEntry item;
-            item.name = Narrow(entry.name);
+            item.name = name;
             item.path = Narrow(entry.path);
+            item.directory = entry.directory;
             item.accessible = accessible;
             modelEntries.push_back(std::move(item));
         }
         xbox::ui::FolderStatus status;
         for (auto const& candidate : xbox::ui::ResolveEbootPathsForFolder(path)) {
             std::vector<uint8_t> magic;
-            if (!ReadBytes(Widen(candidate), magic, 20)) continue;
+            if (!ReadPrefix(Widen(candidate), magic, 20)) continue;
             const auto verdict = xbox::ui::ClassifyMagic(magic.data(), magic.size());
             if (verdict == xbox::ui::EbootVerdict::ValidElf) { status.verdict = xbox::ui::FolderVerdict::ValidElf; status.imagePath = candidate; break; }
             if (verdict == xbox::ui::EbootVerdict::EncryptedSelf) { status.verdict = xbox::ui::FolderVerdict::EncryptedSelf; status.imagePath = candidate; break; }
@@ -847,8 +995,15 @@ private:
             return false;
         }
 
-        const std::string hdd0 = Join(storage, "hdd0");
-        const std::string hdd1 = Join(storage, "hdd1");
+        const std::string writableRoot = !m_localRoot.empty()
+            ? xbox::ui::NormalizeFolderPath(Narrow(m_localRoot))
+            : storage;
+        const std::string hdd0 = Join(writableRoot, "hdd0");
+        const std::string hdd1 = Join(writableRoot, "hdd1");
+        const std::string shadercache = Join(writableRoot, "shadercache");
+        CreateDirectoryFromAppW(Widen(hdd0).c_str(), nullptr);
+        CreateDirectoryFromAppW(Widen(hdd1).c_str(), nullptr);
+        CreateDirectoryFromAppW(Widen(shadercache).c_str(), nullptr);
         const std::string iso = scan.isoPath;
         struct Publication { const char* name; const char* value; };
         const Publication values[] = {
@@ -880,44 +1035,106 @@ private:
 
     void RunDryRun() {
         if (m_ui.status() != xbox::ui::GameStatus::Ready) {
-            m_ui.SetLaunchError("Dry-run requires a supported SFO, ELF, or ISO candidate");
-            LogLine("Dry-run: refused without a supported game candidate");
+            m_ui.SetLaunchError("Launch requires a supported SFO, ELF, or ISO candidate");
+            LogLine("Launch: refused without a supported game candidate");
             return;
         }
-        // Round 1 is a host/dry-run, not a game launch.  The environment switch
-        // makes the intended mode explicit and prevents an accidental real boot.
-        const char* mode = std::getenv("IF2_UWP_DRYRUN");
-        if (!mode || std::strcmp(mode, "1") != 0) {
-            m_ui.SetLaunchError("Dry-run requires IF2_UWP_DRYRUN=1; guest runtime is not linked in Round 1");
-            LogLine("Dry-run: refused without IF2_UWP_DRYRUN=1");
+        if (!if2_guest_is_full_lift()) {
+            // Round 1 is a host/dry-run, not a game launch.  The environment switch
+            // makes the intended mode explicit and prevents an accidental real boot.
+            const char* mode = std::getenv("IF2_UWP_DRYRUN");
+            if (!mode || std::strcmp(mode, "1") != 0) {
+                m_ui.SetLaunchError("Dry-run requires IF2_UWP_DRYRUN=1; guest runtime is not linked in Round 1");
+                LogLine("Dry-run: refused without IF2_UWP_DRYRUN=1");
+                return;
+            }
+            if (!PublishVfsRoots()) {
+                m_ui.SetLaunchError("Dry-run could not validate and publish the selected VFS/HDD roots");
+                LogLine("Dry-run: refused because storage roots were not published");
+                return;
+            }
+            LogLine("Dry-run: checking AppContainer shell; no PS3 guest code is linked");
+            If2GuestLaunchConfig cfg{};
+            std::string error;
+            const int result = if2_guest_launch(cfg, error);
+            const uint64_t lifted = if2_guest_lifted_count();
+            if (result == 0 && lifted == 0) {
+                m_ui.SetDryRunResult(true);
+                LogLine("Dry-run: PASS (shell only; guest not executed; lifted functions=0)");
+            } else {
+                m_ui.SetLaunchError(error.empty() ? "Dry-run stub failed; see if2_boot.log" : error);
+                Log("Dry-run: FAIL result=%d lifted=%llu", result, (unsigned long long)lifted);
+            }
             return;
         }
+
+        // Full-lift one-way CoreWindow handoff.
         if (!PublishVfsRoots()) {
-            m_ui.SetLaunchError("Dry-run could not validate and publish the selected VFS/HDD roots");
-            LogLine("Dry-run: refused because storage roots were not published");
+            m_ui.SetLaunchError("Launch could not validate and publish the selected VFS/HDD roots");
+            LogLine("Launch: refused because storage roots were not published");
             return;
         }
-        LogLine("Dry-run: checking AppContainer shell; no PS3 guest code is linked");
-        const int result = if2_dryrun_guest_main();
-        const uint64_t lifted = if2_guest_lifted_function_count();
-        if (result == 0 && lifted == 0) {
-            m_ui.SetDryRunResult(true);
-            LogLine("Dry-run: PASS (shell only; guest not executed; lifted functions=0)");
-        } else {
-            m_ui.SetLaunchError("Dry-run stub failed; see if2_boot.log");
-            Log("Dry-run: FAIL result=%d lifted=%llu", result, (unsigned long long)lifted);
+
+        If2GuestLaunchConfig cfg{};
+        cfg.core_window = winrt::get_abi(m_window);
+        if (m_window) {
+            const auto bounds = m_window.Bounds();
+            cfg.width = std::max(1u, (uint32_t)std::lround(bounds.Width));
+            cfg.height = std::max(1u, (uint32_t)std::lround(bounds.Height));
+        }
+        xbox::ui::ScanResult const& scan = m_ui.scan();
+        cfg.disc_root = xbox::ui::NormalizeFolderPath(scan.discRoot);
+        cfg.storage_root = xbox::ui::NormalizeFolderPath(
+            scan.storageRoot.empty() ? scan.discRoot : scan.storageRoot);
+        cfg.local_state_root = Narrow(m_localRoot);
+        const std::string writableRoot = !cfg.local_state_root.empty()
+            ? xbox::ui::NormalizeFolderPath(cfg.local_state_root)
+            : cfg.storage_root;
+        cfg.hdd0_root = Join(writableRoot, "hdd0");
+        cfg.hdd1_root = Join(writableRoot, "hdd1");
+        cfg.iso_path = scan.isoPath;
+        SaveIf2Ini();
+        cfg.settings = xbox::ui::If2IniValues(m_if2Text);
+        try {
+            cfg.installed_location = Narrow(
+                winrt::Windows::ApplicationModel::Package::Current().InstalledLocation().Path().c_str());
+        } catch (...) {}
+        cfg.eboot_path = ResolveLaunchEbootPath(
+            scan, cfg.disc_root, cfg.hdd0_root, cfg.local_state_root, cfg.installed_location);
+        if (cfg.eboot_path.empty()) {
+            m_ui.SetLaunchError("Decrypted EBOOT.elf not found. Copy EBOOT.elf to PS3_GAME\\USRDIR\\ or LocalState\\EBOOT.elf.");
+            LogLine("Launch: refused because no valid decrypted PPU64 EBOOT.elf was found");
+            return;
+        }
+        Log("Launch: resolved decrypted EBOOT.elf = %s", cfg.eboot_path.c_str());
+
+        LogLine("Launch: releasing launcher D3D12 swapchain for one-way guest handoff");
+        m_graphicsReady.store(false);
+        m_overlay.Shutdown();
+        m_graphics.Shutdown();
+        m_guestRunning.store(true);
+
+        std::string error;
+        const int result = if2_guest_launch(cfg, error);
+        if (result != 0) {
+            Log("Launch: guest handoff failed (%d): %s", result, error.c_str());
+            m_guestRunning.store(false);
+            InitializeGraphics();
+            m_ui.SetLaunchError(error.empty() ? "Guest launch failed; see if2_boot.log" : error);
         }
     }
 
     void OnSuspending(SuspendingEventArgs const& args) {
         auto deferral = args.SuspendingOperation().GetDeferral();
         try {
-            LogLine("PLM: suspending; releasing UI presentation within the deferral");
+            LogLine("PLM: suspending; releasing presentation within the deferral");
             m_suspended.store(true);
             cellAudio_host_suspend();
-            m_graphicsReady.store(false);
-            m_overlay.Shutdown();
-            m_graphics.Shutdown();
+            if (!m_guestRunning.load()) {
+                m_graphicsReady.store(false);
+                m_overlay.Shutdown();
+                m_graphics.Shutdown();
+            }
             StopTelemetry();
         } catch (...) {
             LogLine("PLM: cleanup failed during suspension");
@@ -926,10 +1143,12 @@ private:
     }
 
     void OnResuming() {
-        LogLine("PLM: resuming; recreating UI-only graphics (no guest was running)");
-        try { InitializeGraphics(); }
-        catch (std::exception const& e) { Log("PLM: graphics resume failed: %s", e.what()); }
-        catch (...) { LogLine("PLM: graphics resume failed"); }
+        LogLine("PLM: resuming");
+        if (!m_guestRunning.load()) {
+            try { InitializeGraphics(); }
+            catch (std::exception const& e) { Log("PLM: graphics resume failed: %s", e.what()); }
+            catch (...) { LogLine("PLM: graphics resume failed"); }
+        }
         StartTelemetry();
         m_suspended.store(false);
         cellAudio_host_resume();
@@ -943,6 +1162,7 @@ private:
     std::wstring m_localRoot;
     std::string m_if2Text;
     std::atomic<bool> m_quit{false};
+    std::atomic<bool> m_guestRunning{false};
     std::atomic<bool> m_graphicsReady{false};
     std::atomic<bool> m_suspended{false};
     std::atomic<bool> m_telemetryStop{false};

@@ -160,10 +160,6 @@ static __declspec(thread) int t_rt_render;   /* 1 on the render thread */
  * -----------------------------------------------------------------------*/
 static const char* sc_dir(void)
 {
-#ifdef PS3RECOMP_UWP
-    /* AppContainer shader cache I/O is disabled; sc_build compiles directly. */
-    return NULL;
-#else
     static char dir[MAX_PATH + 32];
     static int state = -1;                       /* -1 unknown, 0 off, 1 on */
     if (state < 0) {
@@ -171,6 +167,13 @@ static const char* sc_dir(void)
         state = (e && *e == '0') ? 0 : 1;
         if (state) {
             const char* d = getenv("SHADER_CACHE_DIR");
+#ifdef PS3RECOMP_UWP
+            if (d && *d) {
+                snprintf(dir, sizeof dir, "%s", d);
+            } else {
+                state = 0;
+            }
+#else
             if (d && *d) snprintf(dir, sizeof dir, "%s", d);
             else {
                 char exe[MAX_PATH]; DWORD n = GetModuleFileNameA(NULL, exe, MAX_PATH);
@@ -181,10 +184,10 @@ static const char* sc_dir(void)
             CreateDirectoryA(dir, NULL);         /* ERROR_ALREADY_EXISTS is fine */
             DWORD at = GetFileAttributesA(dir);
             if (at == INVALID_FILE_ATTRIBUTES || !(at & FILE_ATTRIBUTE_DIRECTORY)) state = 0;
+#endif
         }
     }
     return state ? dir : NULL;
-#endif
 }
 
 #include "rsx_shader_async.h"   /* sc_path / sc_file_read / sc_build and the compile workers */
@@ -220,21 +223,22 @@ static const char* sc_dir(void)
  * -----------------------------------------------------------------------*/
 static int sc_async_on(void)
 {
-#ifdef PS3RECOMP_UWP
-    return 0;
-#else
     if (s_scp.on >= 0) return s_scp.on;
     s_scp.on = 0;
     const char* e = getenv("SHADER_ASYNC");
     if ((e && *e == '0') || !sc_dir()) return 0;
+#ifdef PS3RECOMP_UWP
+    int n = 4;
+#else
     int n = (int)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) / 4;
+#endif
     const char* t = getenv("SHADER_THREADS");
     if (t && *t) n = atoi(t);
     else if (n > 4) n = 4;
+    if (n < 1) n = 1;
     if (!sc_pool_start(n)) return 0;
     printf("[shader] %d compile worker(s) (SHADER_THREADS), below-normal priority\n", s_scp.threads);
     return 1;
-#endif
 }
 
 /* dxname (48 bytes, may be NULL): the cache file's name, "" without the cache
@@ -313,11 +317,9 @@ static void dec_unlock(void)
 #define FRAME_COUNT         3   /* swap-chain buffers at most (s_sc_buffers) */
 #define MAX_VERTICES    393216  /* per-frame vertex buffer (dbgfont submits
                                  * ~7.5k verts/frame; leave generous headroom) */
-#define MAX_DRAWS         2048  /* per-frame draw records. Sized from the
-                                 * measured worst case (~1841, FRAME_BUDGET);
-                                 * the per-draw constant buffer is
-                                 * VP_CB_STRIDE * MAX_DRAWS * 2 bytes, so 16384
-                                 * asked for a 264 MB upload allocation. */
+#define MAX_DRAWS         4096  /* per-frame draw records. Raised from 2048 to
+                                 * avoid mid-frame [SPLIT] (draws-full) in
+                                 * open-world gameplay; vp_cb is ~69 MB. */
 /* Per-draw VP constant-buffer slot: vp_c[512] + posscale + posoffset
  * (514 vec4 = 8224 B) rounded up to D3D12's 256-byte CBV alignment.
  * Constants are snapshotted at RECORD time -- wave's passes each set their
@@ -586,6 +588,8 @@ typedef struct {
     int mapped;         /* key fields valid: the slot is in the key map */
     int hnext;          /* key-map chain: slot index + 1, 0 = end */
     u32 use_batch;      /* batch it was last bound in; == s_tc.batch: bound in this one */
+    u64 use_frame;      /* frame it was last validated in (for !s_tc.ww UWP fast path) */
+    u8  stable_frames;  /* consecutive unchanged validations (for TEX_STATIC_SKIP) */
     u32 vround;         /* write-tracking round its bytes were last read or verified */
     u64 hash;           /* full content hash of [off, off+span) (write-watch mode) */
     u32 span;           /* guest bytes the upload reads, from off (all faces) */
@@ -1399,11 +1403,13 @@ static int rsx_capfile_armed(void) { return 0; }
 #include "ovl.h"               /* the in-game options overlay (F1 / PS button) */
 #include "rsx_winmenu.h"   /* the menu bar (File / Save / Load / View), window hotkeys, notices */
 #else
-/* CoreWindow has no desktop overlay, window menu, or Win32 pad hook. */
-#define ovl_backbuffer_wanted() (0)
-#define ovl_backbuffer_pass(...) ((void)0)
-#define ovl_note_present() ((void)0)
-#define ovl_shutdown() ((void)0)
+/* CoreWindow has no desktop overlay, window menu, or Win32 pad hook;
+ * provide a self-contained D3D12 backbuffer FPS HUD instead. */
+#include "rsx_uwp_fps_hud.h"
+#define ovl_backbuffer_wanted() (uwp_hud_enabled())
+#define ovl_backbuffer_pass(cl, rtv, w, h) uwp_hud_draw(s_d3d.device, (cl), (rtv), (w), (h))
+#define ovl_note_present() uwp_hud_note_present()
+#define ovl_shutdown() uwp_hud_shutdown()
 #define rsx_winmenu_fps(...) ((void)0)
 #endif
 
@@ -7625,7 +7631,7 @@ static u32 rsx_remap_to_d3d(u32 c1, u32 basef)
 static u32 tex_csum(const u8* base, u32 nbytes)
 {
     u32 h = 2166136261u;
-    u32 step = nbytes > 4096u ? nbytes / 1024u : 4u;
+    u32 step = nbytes > 4096u ? nbytes / 256u : 4u;
     for (u32 i = 0; i + 3 < nbytes; i += step) {
         u32 w32; memcpy(&w32, base + i, sizeof w32);
         h ^= w32; h *= 16777619u;
@@ -9210,14 +9216,38 @@ static int vp_upload_tex_slot(u32 off, u32 w, u32 h, u32 fmt, int cube, u32 mips
                   }
               }
           } else {
-              /* the bytes the upload sampled: every uploaded level and face
-               * (c->span), or level 0 of face 0 with TEX_MIPS=0 */
-              u32 nb;
-              if (mc->on) nb = c->span;
-              else { rsx_tex_layout tl0; rsx_texture_layout(fmt, w, h, &tl0); nb = tc_level0_bytes(&tl0, w, h); }
-              pre_csum = tex_csum(vm_base + c->off, nb); have_csum = 1;
-              s_tc.st_csum++;
-              ok = (pre_csum == c->csum);
+              /* Without MEM_WRITE_WATCH (e.g. UWP), validate at most once per
+               * frame; static textures >=16 KiB unchanged for 4 consecutive
+               * validated frames re-checksum every 16 frames (TEX_STATIC_SKIP=0 disables). */
+              static int s_static_skip = -1;
+              if (s_static_skip < 0) {
+                  const char* e = getenv("TEX_STATIC_SKIP");
+                  s_static_skip = (e && *e == '0') ? 0 : 1;
+              }
+              if (c->use_frame == s_d3d.frame_count) {
+                  ok = 1;
+                  s_tc.st_clean++;
+              } else if (s_static_skip && c->stable_frames >= 4 && c->span >= 16384u &&
+                         s_d3d.frame_count >= c->use_frame &&
+                         (s_d3d.frame_count - c->use_frame) < 16u) {
+                  ok = 1;
+                  s_tc.st_clean++;
+              } else {
+                  /* the bytes the upload sampled: every uploaded level and face
+                   * (c->span), or level 0 of face 0 with TEX_MIPS=0 */
+                  u32 nb;
+                  if (mc->on) nb = c->span;
+                  else { rsx_tex_layout tl0; rsx_texture_layout(fmt, w, h, &tl0); nb = tc_level0_bytes(&tl0, w, h); }
+                  pre_csum = tex_csum(vm_base + c->off, nb); have_csum = 1;
+                  s_tc.st_csum++;
+                  ok = (pre_csum == c->csum);
+                  if (ok) {
+                      c->use_frame = s_d3d.frame_count;
+                      if (c->stable_frames < 255) c->stable_frames++;
+                  } else {
+                      c->stable_frames = 0;
+                  }
+              }
           }
           if (perf_on()) s_tc.st_val_s += perf_now() - t0;
           if (ok) { c->use_batch = s_tc.batch; return slot; } }
@@ -9853,7 +9883,7 @@ tc_reupload:;
 
     t->off = off; t->span = src_span; t->vol = vol;
     t->hash = pre_hash; t->csum = pre_csum;   /* both taken before the conversion read */
-    t->use_batch = s_tc.batch; t->vround = s_tcw.round;
+    t->use_batch = s_tc.batch; t->use_frame = s_d3d.frame_count; t->stable_frames = 0; t->vround = s_tcw.round;
     if (g_tp_on) tp_note_upload(t, !t->mapped, w, h, fmt, cube, kmips, kpitch, nlv, src_span,
                                 tc_fz_src(&fzs, off, src_span));
     if (!t->mapped) {                         /* a new key (a stale one keeps its own) */
@@ -13237,7 +13267,7 @@ static void rt_selfsample(u32 d, int u, int rt, const D3D12DrawRecord* dr)
                 mode == 2 ? "copy before the draw" : "copy of this epoch (RT_SELFSAMPLE=1)", 10); }
     if (s_rtsnap_fr != s_rpc.frame_count) {  /* the last frame with copies: how many */
         static int nl = 0;
-        if (s_rtsnap_nc && (nl < 8 || s_rtsnap_nc > 64)) { nl++;
+        if (s_rtsnap_nc && (nl < 8 || rtsnap_census_on())) { nl++;
             fprintf(stderr, "[SELFSAMPLE] frame %llu: %u target copies%c",
                     (unsigned long long)s_rtsnap_fr, s_rtsnap_nc, 10); }
         s_rtsnap_fr = s_rpc.frame_count; s_rtsnap_nc = 0;
@@ -15080,8 +15110,16 @@ static int rt_async_ok(const RfPacket* p)
           diag = 0;
           for (int i = 0; env[i]; i++) if (getenv(env[i])) diag = 1;
       }
+#ifdef PS3RECOMP_UWP
+      /* UWP's ovl_backbuffer_pass only draws the self-contained D3D12 FPS HUD
+       * (rsx_uwp_fps_hud.h) with no walker/HWND state, so it is safe on RT. */
+      if (diag || perf_on() || p->grab || s_gp_probe_left > 0 || s_pl_min > 0)
+          return rt_why(RTW_DIAG);
+#else
       if (diag || perf_on() || p->grab || s_gp_probe_left > 0 || s_pl_min > 0 || p->ovl_bb)
-          return rt_why(RTW_DIAG); }
+          return rt_why(RTW_DIAG);
+#endif
+    }
     return 1;
 }
 static void render_frame_impl(void);
@@ -17473,7 +17511,7 @@ static void rf_handoff(u32 fi, double rf0)
         s_tframes++;
         ULONGLONG tnow = GetTickCount64();
         if (s_tt0 == 0) s_tt0 = tnow;
-        if (tnow - s_tt0 >= 1000 && s_d3d.hwnd) {
+        if (tnow - s_tt0 >= 1000) {
             extern char g_rsx_title_base[128];
             char tb[256];
             snprintf(tb, sizeof(tb), "%s | FPS: %.2f | draws: %u | %ux%u",
@@ -17481,7 +17519,7 @@ static void rf_handoff(u32 fi, double rf0)
                      s_tframes * 1000.0 / (double)(tnow - s_tt0),
                      s_dbg_last_draws, s_d3d.width, s_d3d.height);
 #ifndef PS3RECOMP_UWP
-            SetWindowTextA(s_d3d.hwnd, tb);
+            if (s_d3d.hwnd) SetWindowTextA(s_d3d.hwnd, tb);
             /* View > Show FPS: the same figure in the corner of the picture
              * (also in borderless fullscreen, where the title is hidden). */
             rsx_winmenu_fps(s_tframes * 1000.0 / (double)(tnow - s_tt0));
@@ -17490,8 +17528,11 @@ static void rf_handoff(u32 fi, double rf0)
              * rate a run script can read without OCR-ing the title bar. */
             { static int fl = -1; if (fl < 0) { const char* e = getenv("FPS_LOG"); fl = (e && *e != '0') ? 1 : 0; }
               static ULONGLONG fl_t0; if (!fl_t0) fl_t0 = tnow;
-              if (fl) fprintf(stderr, "[fps] %.2f draws=%u t=%.0fs%c", s_tframes * 1000.0 / (double)(tnow - s_tt0),
-                              s_dbg_last_draws, (tnow - fl_t0) / 1000.0, 10); }
+              if (fl) {
+                  fprintf(stderr, "[fps] %.2f draws=%u t=%.0fs%c", s_tframes * 1000.0 / (double)(tnow - s_tt0),
+                          s_dbg_last_draws, (tnow - fl_t0) / 1000.0, 10);
+                  fflush(stderr);
+              } }
             s_tframes = 0;
             s_tt0 = tnow;
         }
@@ -19765,7 +19806,11 @@ static void d3d12_draw_arrays(void* ud, u32 primitive, u32 first, u32 count)
     /* Log the first 20 calls in detail, then every 1000th to show liveness
      * without flooding. */
     static u64 s_total = 0;
+#ifdef PS3RECOMP_UWP
+    if (s_total < 20) {
+#else
     if (s_total < 20 || (s_total % 1000) == 0) {
+#endif
         printf("[D3D12] draw_arrays #%llu prim=%u first=%u count=%u\n",
                (unsigned long long)s_total, primitive, first, count);
     }

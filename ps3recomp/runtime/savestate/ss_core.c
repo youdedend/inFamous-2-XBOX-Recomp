@@ -30,7 +30,9 @@
 #include <string.h>
 #ifdef _WIN32
 #  include <windows.h>
-#  pragma comment(lib, "user32.lib")      /* MessageBoxA: a load that fails past its point of no return */
+#  ifndef PS3RECOMP_UWP
+#    pragma comment(lib, "user32.lib")    /* MessageBoxA: a load that fails past its point of no return */
+#  endif
 #else
 #  include <pthread.h>
 #endif
@@ -2159,12 +2161,14 @@ static void load_fatal(const char* fmt, ...)
     fflush(stderr);
     fflush(stdout);
 #ifdef _WIN32
+#  ifndef PS3RECOMP_UWP
     if (s_cfg.fatal_box) {
         char m[600];
         snprintf(m, sizeof m, "Loading the save state failed, and the game cannot go on:\n\n%s\n\n"
                               "The game will close. Your own game saves are not affected.", b);
         MessageBoxA(NULL, m, "Save state", MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND);
     }
+#  endif
     ExitProcess(3);
 #else
     _exit(3);

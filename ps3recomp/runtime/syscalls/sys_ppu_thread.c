@@ -580,8 +580,14 @@ static int64_t sys_ppu_thread_create_body(ppu_context* ctx)
      * each miss is an audible gap. A mild boost, not TIME_CRITICAL: these
      * threads sleep between polls.
      * ponytail: two host levels only; map the full range if a title needs it. */
-    if (priority < 256)
+#ifdef PS3RECOMP_UWP
+    /* On 4-core Xbox Series S UWP, keep spawned helper/FIOS/SPURS/SPU threads
+     * at THREAD_PRIORITY_NORMAL so they do not preempt the main PPU thread or
+     * RSX render thread (priority inversion from signed priority < 256). */
+#else
+    if (priority >= 0 && priority < 256)
         SetThreadPriority(t->host_thread, THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
 #else
     /* Same reservation, for the same reason. This is the HOST stack the
      * recompiled C frames run on, not the guest stack (allocated above out of

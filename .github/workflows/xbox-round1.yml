@@ -5,6 +5,24 @@ on:
     branches: [main, 'arena/**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      recomp_mode:
+        description: 'Build mode (auto, dryrun, full)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - dryrun
+          - full
+      recomp_source:
+        description: 'Source for private EBOOT.elf and libsre.prx in full mode'
+        required: false
+        default: 'private-release'
+        type: choice
+        options:
+          - private-release
+          - url
 
 jobs:
   host:
@@ -16,6 +34,7 @@ jobs:
       - name: Host model and boundary tests
         run: |
           set -euo pipefail
+          python3 scripts/test_prepare_if2_recomp.py
           python3 scripts/test_xbox_round1.py
           python3 scripts/test_xbox_round2.py
           python3 scripts/xbox_preflight_audit.py --root . --scorecard
@@ -25,14 +44,16 @@ jobs:
           c++ -std=c++17 -Wall -Wextra -Werror -I. -c xbox/ui/ui_d3d12.cpp -o /tmp/if2_ui_d3d12.o
           c++ -std=c++17 -Wall -Wextra -Werror -I. -c xbox/if2_graphics.cpp -o /tmp/if2_graphics.o
           c++ -std=c++17 -Wall -Wextra -Werror -I. -c xbox/dryrun_guest.cpp -o /tmp/if2_dryrun_guest.o
-          python3 -m py_compile scripts/test_xbox_round1.py scripts/test_xbox_round2.py scripts/xbox_preflight_audit.py xbox/ui/gen_theme_c.py xbox/Assets/generate_assets.py
+          python3 -m py_compile scripts/prepare_if2_recomp.py scripts/test_prepare_if2_recomp.py scripts/test_xbox_round1.py scripts/test_xbox_round2.py scripts/xbox_preflight_audit.py xbox/ui/gen_theme_c.py xbox/Assets/generate_assets.py
           git diff --check
 
   uwp:
     runs-on: windows-latest
     permissions:
       contents: read
-    timeout-minutes: 45
+    timeout-minutes: 120
+    outputs:
+      recomp_mode: ${{ steps.prepare_recomp.outputs.recomp_mode }}
     steps:
       - uses: actions/checkout@v4
       - name: Preflight before compiling
@@ -44,6 +65,61 @@ jobs:
           if ($preflightExit -ne 0) {
             throw "Preflight failed (exit $preflightExit): $($preflightOutput -join [Environment]::NewLine)"
           }
+
+      - name: Prepare recomp mode (dryrun or full)
+        id: prepare_recomp
+        shell: pwsh
+        env:
+          RECOMP_MODE: ${{ inputs.recomp_mode || 'auto' }}
+          RECOMP_SOURCE: ${{ inputs.recomp_source || 'private-release' }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+          RECOMP_EBOOT_URL: ${{ secrets.RECOMP_EBOOT_URL }}
+          RECOMP_LIBSRE_URL: ${{ secrets.RECOMP_LIBSRE_URL }}
+          GH_TOKEN: ${{ secrets.RECOMP_GH_TOKEN || github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $prepLog = Join-Path $env:RUNNER_TEMP 'prepare-recomp.log'
+          & python scripts/prepare_if2_recomp.py --root . --mode $env:RECOMP_MODE --source $env:RECOMP_SOURCE *> $prepLog
+          $prepExit = $LASTEXITCODE
+          Get-Content -LiteralPath $prepLog | ForEach-Object { Write-Host $_ }
+          if ($prepExit -ne 0) {
+            $tail = (Get-Content -LiteralPath $prepLog | Select-Object -Last 60) -join "`n"
+            $tail = $tail.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Host ("::error title=prepare_if2_recomp failure::" + $tail)
+            throw "prepare_if2_recomp.py failed (exit $prepExit)"
+          }
+          $modeLine = Get-Content $env:GITHUB_ENV | Where-Object { $_ -like 'EFFECTIVE_RECOMP_MODE=*' } | Select-Object -Last 1
+          $mode = if ($modeLine) { $modeLine.Split('=', 2)[1].Trim() } else { 'dryrun' }
+          "recomp_mode=$mode" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Effective UWP build mode: $mode"
+
+      - name: Cache sccache (full-lift mode)
+        if: steps.prepare_recomp.outputs.recomp_mode == 'full'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\sccache-cache
+          key: sccache-if2-uwp-${{ runner.os }}-${{ hashFiles('ps3recomp/CMakeLists.txt', 'xbox/CMakeLists.txt') }}
+          restore-keys: |
+            sccache-if2-uwp-${{ runner.os }}-
+
+      - name: Install sccache 0.21.0 (full-lift mode)
+        if: steps.prepare_recomp.outputs.recomp_mode == 'full'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = 'v0.21.0'
+          $zip = Join-Path $env:RUNNER_TEMP "sccache-$ver.zip"
+          $dir = Join-Path $env:RUNNER_TEMP 'sccache-bin'
+          $url = "https://github.com/mozilla/sccache/releases/download/$ver/sccache-$ver-x86_64-pc-windows-msvc.zip"
+          curl.exe -fsSL --retry 3 -o $zip $url
+          if ($LASTEXITCODE -ne 0) { throw 'sccache download failed' }
+          if (Test-Path $dir) { Remove-Item -Recurse -Force $dir }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+          $exe = Get-ChildItem -LiteralPath $dir -Recurse -File -Filter sccache.exe | Select-Object -First 1
+          if (-not $exe) { throw 'sccache.exe not found in archive' }
+          Add-Content $env:GITHUB_PATH $exe.DirectoryName
+          "SCCACHE_DIR=$($env:RUNNER_TEMP)\sccache-cache" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "SCCACHE_CACHE_SIZE=4G" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Configure MSVC environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -175,11 +251,20 @@ jobs:
           Add-Content $env:GITHUB_PATH (Split-Path $clang.Source -Parent)
           "clang-cl: $($clang.Source)"
 
-      - name: Configure guest-free UWP target
+      - name: Configure UWP target
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+          $sdkRoot = 'C:\Program Files (x86)\Windows Kits\10'
+          $modeFlag = if ($env:EFFECTIVE_RECOMP_MODE -eq 'full') { '-DIF2_UWP_FULL_LIFT=ON' } else { '-DIF2_UWP_DRYRUN=ON' }
+          $extraFlags = @()
+          if ($env:EFFECTIVE_RECOMP_MODE -eq 'full') {
+            $extraFlags += '-DCMAKE_C_COMPILER_LAUNCHER=sccache'
+            $extraFlags += '-DCMAKE_CXX_COMPILER_LAUNCHER=sccache'
+          }
           cmake -S . -B build-uwp -G Ninja `
-            -DIF2_UWP_DRYRUN=ON `
+            $modeFlag `
+            -DPS3RECOMP_UWP=ON `
             -DCMAKE_SYSTEM_NAME=WindowsStore `
             -DCMAKE_SYSTEM_VERSION=$env:SDK_VERSION `
             "-DIF2_WINDOWS_SDK_ROOT=$sdkRoot" `
@@ -191,7 +276,8 @@ jobs:
             "-DCPPWINRT_ROOT=$env:CPPWINRT_ROOT" `
             "-DCMAKE_C_STANDARD_LIBRARIES=WindowsApp.lib" `
             "-DCMAKE_CXX_STANDARD_LIBRARIES=WindowsApp.lib" `
-            -DCMAKE_BUILD_TYPE=Release
+            -DCMAKE_BUILD_TYPE=Release `
+            @extraFlags
           if ($LASTEXITCODE -ne 0) { throw 'UWP configure failed' }
 
       - name: Compile and link UWP dry-run
@@ -210,7 +296,7 @@ jobs:
           $buildLog = Join-Path $PWD 'build-uwp-build.log'
           if (Test-Path $buildLog) {
             $lines = Get-Content -LiteralPath $buildLog
-            $errors = @($lines | Where-Object { $_ -match 'error:|fatal error|undefined reference|error LNK|unknown argument' })
+            $errors = @($lines | Where-Object { $_ -match 'error:|fatal error|undefined reference|error LNK|lld-link: error' })
             if ($errors.Count -eq 0) { $errors = @($lines | Select-Object -Last 100) }
             $details = ($errors | Select-Object -First 120) -join "`n"
             $details = $details.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
@@ -220,6 +306,29 @@ jobs:
       - name: Audit executable imports
         shell: pwsh
         run: |
+          if ($env:EFFECTIVE_RECOMP_MODE -eq 'full') {
+            $ebootStageDir = Join-Path $env:RUNNER_TEMP 'if2-eboot'
+            if (Test-Path $ebootStageDir) { Remove-Item -Recurse -Force $ebootStageDir }
+            New-Item -ItemType Directory -Path $ebootStageDir -Force | Out-Null
+            $ebootCandidates = @(
+              'build-recomp-inputs/EBOOT.elf',
+              'game/hdd0/game/BCUS98125/USRDIR/EBOOT.elf',
+              'game/disc/PS3_GAME/USRDIR/EBOOT.elf'
+            )
+            $foundEboot = $null
+            foreach ($cand in $ebootCandidates) {
+              if (Test-Path $cand) { $foundEboot = $cand; break }
+            }
+            if ($foundEboot) {
+              $dstEboot = Join-Path $ebootStageDir 'EBOOT.elf'
+              Copy-Item $foundEboot $dstEboot
+              $ebootBytes = (Get-Item $dstEboot).Length
+              Write-Host ("::notice title=Bundled EBOOT.elf::" + $foundEboot + " (" + $ebootBytes + " bytes)")
+            }
+            foreach ($tmpDir in @('game', 'build-recomp-inputs', 'analysis/pm', 'analysis/jobmods', 'analysis/spu_images')) {
+              if (Test-Path $tmpDir) { Remove-Item -Recurse -Force $tmpDir }
+            }
+          }
           $exe = Get-ChildItem build-uwp -Recurse -File -Filter InFamous2Recomp.exe | Select-Object -First 1
           if (-not $exe) { throw 'Built executable not found' }
           $log = Join-Path (Join-Path $PWD 'build-uwp') 'imports.txt'
@@ -227,50 +336,103 @@ jobs:
           $dumpbinExit = $LASTEXITCODE
           if ($dumpbinExit -ne 0) { throw "dumpbin failed (exit $dumpbinExit)" }
           Get-Content -LiteralPath $log | ForEach-Object { Write-Host $_ }
-          python scripts/xbox_preflight_audit.py --root . --dumpbin $log
-          $importAuditExit = $LASTEXITCODE
-          if ($importAuditExit -ne 0) {
-            Get-Content -LiteralPath $log | ForEach-Object { Write-Host $_ }
-            throw "Desktop import audit failed (exit $importAuditExit)"
-          }
           $dependencyText = (Get-Content -LiteralPath $log |
             Where-Object { $_ -match '^\s*[A-Za-z0-9][A-Za-z0-9_.+-]*\.dll\s*$' } |
             ForEach-Object { $_.Trim() }) -join ', '
           $dependencyText = $dependencyText.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
           Write-Host ("::notice title=InFamous2Recomp dependencies::" + $dependencyText)
+          $fullDllsCheck = @(Get-Content -LiteralPath $log |
+            Where-Object { $_ -match '^\s*[A-Za-z0-9][A-Za-z0-9_.+-]*\.dll\s*$' } |
+            ForEach-Object { $_.Trim().ToLowerInvariant() })
+          foreach ($badDll in @('user32.dll', 'kernel32.dll')) {
+            if ($fullDllsCheck -contains $badDll) {
+              $badImps = (& dumpbin.exe "/imports:$badDll" $exe.FullName | Select-Object -First 80) -join "`n"
+              $badImps = $badImps.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Host ("::error title=$badDll imports::" + $badImps)
+            }
+          }
+          $auditOut = & python scripts/xbox_preflight_audit.py --root . --dumpbin $log 2>&1
+          $importAuditExit = $LASTEXITCODE
+          $auditOut | ForEach-Object { Write-Host $_ }
+          if ($importAuditExit -ne 0) {
+            $errMsg = (($auditOut | Select-Object -Last 60) -join "`n").Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Host ("::error title=Audit executable imports::" + $errMsg)
+            throw "Desktop import audit failed (exit $importAuditExit)"
+          }
+
+          if ($env:EFFECTIVE_RECOMP_MODE -eq 'full') {
+            $fullDlls = @(Get-Content -LiteralPath $log |
+              Where-Object { $_ -match '^\s*[A-Za-z0-9][A-Za-z0-9_.+-]*\.dll\s*$' } |
+              ForEach-Object { $_.Trim().ToLowerInvariant() })
+            foreach ($req in @('xaudio2_9.dll', 'd3d12.dll', 'd3dcompiler_47.dll')) {
+              if ($fullDlls -notcontains $req) {
+                throw "Full-lift InFamous2Recomp.exe missing required UWP runtime import: $req (found: $($fullDlls -join ', '))"
+              }
+            }
+          }
+
+          if ($env:EFFECTIVE_RECOMP_MODE -ne 'full') {
+            $linkExe = Get-ChildItem build-uwp -Recurse -File -Filter if2_uwp_runtime_link_check.exe | Select-Object -First 1
+            if (-not $linkExe) { throw 'if2_uwp_runtime_link_check.exe not found' }
+            $linkLog = Join-Path (Join-Path $PWD 'build-uwp') 'imports_link_check.txt'
+            & dumpbin.exe /dependents $linkExe.FullName | Out-File $linkLog -Encoding ascii
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin failed on if2_uwp_runtime_link_check.exe (exit $LASTEXITCODE)" }
+            Get-Content -LiteralPath $linkLog | ForEach-Object { Write-Host $_ }
+            $linkDlls = @(Get-Content -LiteralPath $linkLog |
+              Where-Object { $_ -match '^\s*[A-Za-z0-9][A-Za-z0-9_.+-]*\.dll\s*$' } |
+              ForEach-Object { $_.Trim().ToLowerInvariant() })
+            $linkDepText = ($linkDlls -join ', ').Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+            Write-Host ("::notice title=if2_uwp_runtime_link_check dependencies::" + $linkDepText)
+            if ($linkDlls -contains 'user32.dll') {
+              $u32 = (& dumpbin.exe /imports:user32.dll $linkExe.FullName | Select-Object -First 60) -join "`n"
+              $u32 = $u32.Replace('%', '%25').Replace("`r", '%0D').Replace("`n", '%0A')
+              Write-Host ("::error title=user32.dll imports::" + $u32)
+            }
+            python scripts/xbox_preflight_audit.py --root . --dumpbin $linkLog
+            if ($LASTEXITCODE -ne 0) {
+              throw "Desktop import audit failed on if2_uwp_runtime_link_check.exe (exit $LASTEXITCODE)"
+            }
+            foreach ($req in @('xaudio2_9.dll', 'd3d12.dll', 'd3dcompiler_47.dll')) {
+              if ($linkDlls -notcontains $req) {
+                throw "if2_uwp_runtime_link_check.exe missing required UWP runtime import: $req (found: $($linkDlls -join ', '))"
+              }
+            }
+          }
 
       - name: Package unsigned MSIX
         shell: pwsh
         run: |
-          pwsh -NoProfile -File scripts/xbox_package.ps1 -BuildDir build-uwp `
-            -OutputDir build-uwp/package -RuntimeDllDir $env:RUNTIME_DLL_DIR
+          $pkgVersion = "0.1.$($env:GITHUB_RUN_NUMBER).0"
+          Write-Host ("::notice title=Staged MSIX Version::" + $pkgVersion)
+          $pkgArgs = @('-BuildDir', 'build-uwp', '-OutputDir', 'build-uwp/package', '-RuntimeDllDir', $env:RUNTIME_DLL_DIR, '-PackageVersion', $pkgVersion)
+          if ($env:EFFECTIVE_RECOMP_MODE -eq 'full') {
+            $pkgArgs += @('-PrxDir', 'generated/prx')
+            $stagedEboot = Join-Path (Join-Path $env:RUNNER_TEMP 'if2-eboot') 'EBOOT.elf'
+            if (Test-Path $stagedEboot) {
+              $pkgArgs += @('-EbootPath', $stagedEboot)
+            }
+          }
+          pwsh -NoProfile -File scripts/xbox_package.ps1 @pkgArgs
           if ($LASTEXITCODE -ne 0) { throw 'MSIX packaging failed' }
 
       - name: Sign MSIX and export public certificate
         shell: pwsh
+        env:
+          XBOX_SIGN_PFX_B64: ${{ secrets.XBOX_SIGN_PFX_B64 }}
+          XBOX_SIGN_PFX_PASS: ${{ secrets.XBOX_SIGN_PFX_PASS }}
         run: |
           $ErrorActionPreference = 'Stop'
           $packageDir = Join-Path $PWD 'build-uwp/package'
           $package = Join-Path $packageDir 'InFamous2Xbox.msix'
           $signingDir = Join-Path $env:RUNNER_TEMP 'if2-signing'
           $signingLog = Join-Path $signingDir 'signtool.log'
+          $cert = $null
+          $ephemeral = $false
           try {
             if (-not (Test-Path $package)) { throw "Packaged MSIX not found: $package" }
             if (Test-Path $signingDir) { Remove-Item -Recurse -Force $signingDir }
             New-Item -ItemType Directory -Path $signingDir -Force | Out-Null
-            $cert = New-SelfSignedCertificate `
-              -Subject 'CN=InFamous2Xbox' `
-              -Type CodeSigningCert `
-              -CertStoreLocation 'Cert:\CurrentUser\My' `
-              -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
-              -KeyUsage DigitalSignature `
-              -NotAfter ((Get-Date).AddYears(1))
-            if ($cert.Subject -ne 'CN=InFamous2Xbox') { throw 'Unexpected signing certificate subject' }
-            $storeCert = Get-ChildItem -Path 'Cert:\CurrentUser\My' -ErrorAction SilentlyContinue |
-              Where-Object { $_.Thumbprint -eq $cert.Thumbprint } | Select-Object -First 1
-            if (-not $storeCert) { throw 'The new signing certificate is not present in the current-user My store' }
             $publicCert = Join-Path $packageDir 'InFamous2Xbox.cer'
-            Export-Certificate -Cert $cert -FilePath $publicCert -Type CERT
             $signtool = Get-Command signtool.exe -CommandType Application -ErrorAction SilentlyContinue
             if (-not $signtool) {
               $sdkRoots = @($env:WindowsSdkDir, 'C:\Program Files (x86)\Windows Kits\10') |
@@ -287,8 +449,39 @@ jobs:
             }
             if (-not $signtool) { throw 'signtool.exe was not found in PATH or the x64 Windows SDK' }
             $signtoolPath = $signtool.Source
-            & $signtoolPath sign /s My /sha1 $cert.Thumbprint /fd SHA256 $package *> $signingLog
-            $signExit = $LASTEXITCODE
+
+            if (-not [string]::IsNullOrWhiteSpace($env:XBOX_SIGN_PFX_B64) -and
+                -not [string]::IsNullOrWhiteSpace($env:XBOX_SIGN_PFX_PASS)) {
+              $pfxPath = Join-Path $signingDir 'cert.pfx'
+              [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:XBOX_SIGN_PFX_B64.Trim()))
+              $x509 = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2(
+                $pfxPath,
+                $env:XBOX_SIGN_PFX_PASS,
+                [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable)
+              $cert = $x509
+              if ($cert.Subject -ne 'CN=InFamous2Xbox') { throw "Unexpected persistent signing certificate subject: $($cert.Subject)" }
+              [System.IO.File]::WriteAllBytes($publicCert, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+              Write-Host ("::notice title=Signing certificate::persistent SHA1=" + $cert.Thumbprint)
+              & $signtoolPath sign /f $pfxPath /p $env:XBOX_SIGN_PFX_PASS /fd SHA256 $package *> $signingLog
+              $signExit = $LASTEXITCODE
+            } else {
+              $ephemeral = $true
+              $cert = New-SelfSignedCertificate `
+                -Subject 'CN=InFamous2Xbox' `
+                -Type CodeSigningCert `
+                -CertStoreLocation 'Cert:\CurrentUser\My' `
+                -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256 `
+                -KeyUsage DigitalSignature `
+                -NotAfter ((Get-Date).AddYears(1))
+              if ($cert.Subject -ne 'CN=InFamous2Xbox') { throw 'Unexpected signing certificate subject' }
+              $storeCert = Get-ChildItem -Path 'Cert:\CurrentUser\My' -ErrorAction SilentlyContinue |
+                Where-Object { $_.Thumbprint -eq $cert.Thumbprint } | Select-Object -First 1
+              if (-not $storeCert) { throw 'The new signing certificate is not present in the current-user My store' }
+              Export-Certificate -Cert $cert -FilePath $publicCert -Type CERT
+              Write-Host ("::notice title=Signing certificate::ephemeral SHA1=" + $cert.Thumbprint)
+              & $signtoolPath sign /s My /sha1 $cert.Thumbprint /fd SHA256 $package *> $signingLog
+              $signExit = $LASTEXITCODE
+            }
             Get-Content -LiteralPath $signingLog | ForEach-Object { Write-Host $_ }
             if ($signExit -ne 0) {
               throw "signtool signing failed (exit $signExit): $(Get-Content -LiteralPath $signingLog -Raw)"
@@ -296,7 +489,7 @@ jobs:
             $signature = Get-AuthenticodeSignature -LiteralPath $package
             if ($null -eq $signature.SignerCertificate -or
                 $signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint) {
-              throw 'The MSIX signer does not match the ephemeral certificate'
+              throw 'The MSIX signer does not match the signing certificate'
             }
             $statusMessage = ([string]$signature.StatusMessage).ToLowerInvariant()
             $expectedUntrustedRoot = $signature.Status -eq 'NotTrusted' -or
@@ -337,7 +530,7 @@ jobs:
           retention-days: 7
 
   publish-dryrun-prerelease:
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && needs.uwp.outputs.recomp_mode == 'full')
     needs: [host, uwp]
     runs-on: ubuntu-latest
     permissions:
@@ -362,18 +555,26 @@ jobs:
           (cd release && sha256sum -c InFamous2Xbox.sha256)
           openssl x509 -inform DER -in release/InFamous2Xbox.cer -noout -subject -nameopt RFC2253 |
             grep -E 'subject=.*CN[ =]+InFamous2Xbox'
-      - name: Publish rolling xbox-dryrun prerelease
+      - name: Publish rolling xbox prerelease
         env:
           GH_TOKEN: ${{ github.token }}
+          RECOMP_MODE: ${{ needs.uwp.outputs.recomp_mode }}
         shell: bash
         run: |
           set -euo pipefail
-          tag=xbox-dryrun
-          notes="Signed Xbox dry-run package from ${{ github.sha }}."
+          if [ "${RECOMP_MODE:-dryrun}" = "full" ]; then
+            tag=xbox-rolling
+            title="Xbox full-lift (rolling)"
+            notes="Signed Xbox full-lift package from ${{ github.sha }}."
+          else
+            tag=xbox-dryrun
+            title="Xbox dry-run (rolling)"
+            notes="Signed Xbox dry-run package from ${{ github.sha }}."
+          fi
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release edit "$tag" --prerelease --title "Xbox dry-run (rolling)" --notes "$notes"
+            gh release edit "$tag" --prerelease --title "$title" --notes "$notes"
             gh release upload "$tag" release/InFamous2Xbox.msix release/InFamous2Xbox.cer release/InFamous2Xbox.sha256 --clobber
           else
-            gh release create "$tag" release/InFamous2Xbox.msix release/InFamous2Xbox.cer release/InFamous2Xbox.sha256 --prerelease --title "Xbox dry-run (rolling)" --notes "$notes" --target "${{ github.sha }}"
+            gh release create "$tag" release/InFamous2Xbox.msix release/InFamous2Xbox.cer release/InFamous2Xbox.sha256 --prerelease --title "$title" --notes "$notes" --target "${{ github.sha }}"
           fi
           gh release view "$tag" --json tagName,isPrerelease,url,assets

@@ -65,7 +65,12 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--dumps", default=os.path.join(ROOT, "analysis", "pm"))
     ap.add_argument("--out", default=os.path.join(ROOT, "generated", "spu_pm"))
-    ap.add_argument("--sdk", default=os.path.join(ROOT, "external", "ps3recomp"))
+    default_sdk = (
+        os.path.join(ROOT, "ps3recomp")
+        if os.path.isfile(os.path.join(ROOT, "ps3recomp", "CMakeLists.txt"))
+        else os.path.join(ROOT, "external", "ps3recomp")
+    )
+    ap.add_argument("--sdk", default=os.environ.get("PS3RECOMP") or default_sdk)
     ap.add_argument("--base", type=lambda s: int(s, 0), default=0xA00)
     # Ids are 8-bit in the dispatch key. Game images 1.., libsre 41.., jobmods
     # 200.. (lift_jobmods.py) -> policy modules 120..

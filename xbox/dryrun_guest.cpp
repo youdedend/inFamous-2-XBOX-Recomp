@@ -1,6 +1,7 @@
 // Public CI-only guest-free dry run.  The empty registration table is linked
 // from ppu_recomp_stub.c; no PS3 guest code is executed in this mode.
 #include "dryrun_guest.h"
+#include "guest_runner.h"
 #include "ppu_recomp.h"
 
 #include <cstdlib>
@@ -22,4 +23,19 @@ extern "C" int if2_dryrun_guest_main(void) {
 
 extern "C" uint64_t if2_guest_lifted_function_count(void) {
     return function_table_count;
+}
+
+bool if2_guest_is_full_lift() {
+    return false;
+}
+
+int if2_guest_launch(If2GuestLaunchConfig const& cfg, std::string& error_out) {
+    (void)cfg;
+    const int rc = if2_dryrun_guest_main();
+    if (rc != 0) error_out = "Dry-run stub failed; see if2_boot.log";
+    return rc;
+}
+
+uint64_t if2_guest_lifted_count() {
+    return if2_guest_lifted_function_count();
 }

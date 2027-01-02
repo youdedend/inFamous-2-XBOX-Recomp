@@ -555,6 +555,49 @@ volatile unsigned g_spu_putllc_sync_hit = 0;
  * dump) gave every channel write a 1.3 KB frame, a stack cookie and a full
  * callee-saved spill. spu_wrch_impl tests spu_sbx_is_atomic() first, the same
  * four commands this classifies, so plain DMA never pays the call. */
+#ifdef __AVX2__
+#include <immintrin.h>
+#endif
+
+static inline int spu_line_eq128(const uint8_t* a, const uint8_t* b)
+{
+#ifdef __AVX2__
+    __m256i d0 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(a + 0)),
+                                  _mm256_loadu_si256((const __m256i*)(b + 0)));
+    __m256i d1 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(a + 32)),
+                                  _mm256_loadu_si256((const __m256i*)(b + 32)));
+    __m256i d2 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(a + 64)),
+                                  _mm256_loadu_si256((const __m256i*)(b + 64)));
+    __m256i d3 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(a + 96)),
+                                  _mm256_loadu_si256((const __m256i*)(b + 96)));
+    __m256i acc = _mm256_or_si256(_mm256_or_si256(d0, d1), _mm256_or_si256(d2, d3));
+    return _mm256_testz_si256(acc, acc) != 0;
+#else
+    return memcmp(a, b, MFC_ATOMIC_LINE) == 0;
+#endif
+}
+
+static inline void spu_line_copy128_dual(uint8_t* dst1, uint8_t* dst2, const uint8_t* src)
+{
+#ifdef __AVX2__
+    __m256i v0 = _mm256_loadu_si256((const __m256i*)(src + 0));
+    __m256i v1 = _mm256_loadu_si256((const __m256i*)(src + 32));
+    __m256i v2 = _mm256_loadu_si256((const __m256i*)(src + 64));
+    __m256i v3 = _mm256_loadu_si256((const __m256i*)(src + 96));
+    _mm256_storeu_si256((__m256i*)(dst1 + 0), v0);
+    _mm256_storeu_si256((__m256i*)(dst1 + 32), v1);
+    _mm256_storeu_si256((__m256i*)(dst1 + 64), v2);
+    _mm256_storeu_si256((__m256i*)(dst1 + 96), v3);
+    _mm256_storeu_si256((__m256i*)(dst2 + 0), v0);
+    _mm256_storeu_si256((__m256i*)(dst2 + 32), v1);
+    _mm256_storeu_si256((__m256i*)(dst2 + 64), v2);
+    _mm256_storeu_si256((__m256i*)(dst2 + 96), v3);
+#else
+    memcpy(dst1, src, MFC_ATOMIC_LINE);
+    memcpy(dst2, dst1, MFC_ATOMIC_LINE);
+#endif
+}
+
 static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
 {
     /* Classify FIRST. Every MFC_Cmd write lands here, and only the switch at
@@ -717,18 +760,8 @@ static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t c
          * same instant. Copying the snapshot from `ls` restores that property,
          * and a store that lands after the read now leaves BOTH stale -- which
          * is what makes the lost-reservation event fire. */
-        memcpy(ls, mem, MFC_ATOMIC_LINE);              /* line -> local store */
-        /* Snapshot from `ls`, NOT a second read of `mem`. Hardware GETLLAR is a
-         * single atomic 128-byte read, so the reserved data and the reservation
-         * come from the same instant. Reading guest memory twice lets a PPU store
-         * land between them, leaving the SPU a STALE line and a FRESH snapshot --
-         * and then both halves of the wait fail: the SPU compares its stale copy,
-         * sees produced == consumed and sleeps on MFC_LLR_LOST_EVENT, while the
-         * reservation poll compares memory against a snapshot that already holds
-         * the new value, finds no difference, and never raises the event. Nobody
-         * wakes anybody. Snapshotting from `ls` makes a later store leave BOTH
-         * stale, which is exactly what makes the lost-reservation event fire. */
-        memcpy(ctx->resv_line, ls, MFC_ATOMIC_LINE);   /* snapshot for compare */
+        /* Single-pass 128-byte load into both local store and reservation snapshot. */
+        spu_line_copy128_dual(ls, ctx->resv_line, mem);
         /* MFC_RdAtomicStat after a GETLLAR reads 4 (GETLLAR complete), not 0:
          * Havok's SPU allocator (GH3 collide task, LS 0xA66C) re-issues the
          * GETLLAR until that bit is set, and spun forever on 0. PUTLLUC is 2. */
@@ -739,8 +772,21 @@ static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t c
          * once per line with the line's head, so the stuck word is visible
          * without a per-function probe. */
         { static SPU_THREAD_LOCAL uint32_t t_ea; static SPU_THREAD_LOCAL unsigned long t_n;
+          static int s_llar_yield = -1;
+          if (s_llar_yield < 0) {
+              const char* e = getenv("IF2_SPU_LLAR_YIELD");
+              s_llar_yield = (e && *e == '0') ? 0 : 1;
+          }
           if (ea != t_ea) { t_ea = ea; t_n = 0; }
-          else if (++t_n == 4000000) {
+          else {
+              ++t_n;
+#ifdef _WIN32
+              if (s_llar_yield && t_n > 16384 && (t_n & 1023u) == 0) {
+                  YieldProcessor();
+                  SwitchToThread();
+              }
+#endif
+              if (t_n == 4000000) {
               const uint8_t* m = vm_base + ea;
               fprintf(stderr, "[spu-spin] img=%d pc=0x%05X lr=0x%05X GETLLAR ea=0x%08X x4M; line:"
                               " %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X %02X%02X%02X%02X\n",
@@ -784,7 +830,7 @@ static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t c
                     e = (*end == ',') ? end + 1 : end;
                 } }
               fflush(stderr);
-          } }
+          } } }
         spu_lockline_unlock();
         /* SPU_LLARWATCH=<hex EA>: every GETLLAR of that line, with the LSA it
          * used and the first word as it lands in BOTH places.
@@ -850,7 +896,7 @@ static __attribute__((noinline)) int spu_mfc_atomic(spu_context* ctx, uint32_t c
           if (b && (ea & ~127u) == (b & ~127u)) g_spu_putllc_sync_hit++; }
         spu_lockline_lock();
         if (ctx->resv_valid && ctx->resv_ea == ea &&
-            memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {
+            spu_line_eq128(mem, ctx->resv_line)) {
             { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
               spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
             memcpy(mem, ls, MFC_ATOMIC_LINE);          /* commit local store */
@@ -1022,6 +1068,26 @@ static void spu_wrch_impl(spu_context* ctx, uint32_t channel, u128 value)
 {
     if (__builtin_expect(s_wrch_chhist != 0, 0)) spu_wrch_chhist(channel);
     uint32_t v = value._u32[0];  /* channel writes use the preferred slot */
+
+    /* PS3_SPU_FASTCH (default 1, kill-switch =0): fast path for plain
+     * MFC_WrTagUpdate and non-atomic MFC_Cmd (GET/PUT). */
+    static int s_fastch = -1;
+    if (s_fastch < 0) {
+        const char* e = getenv("PS3_SPU_FASTCH");
+        s_fastch = (e && *e == '0') ? 0 : 1;
+    }
+    if (__builtin_expect(s_fastch && channel == MFC_WrTagUpdate, 0)) {
+        mfc_channel_write(mfc_for(ctx), ctx, MFC_WrTagUpdate, v);
+        if (v != 0 && (ctx->event_mask & 0x1u)) {
+            ctx->event_status |= 0x1u;
+            spu_ch_wake(ctx);
+        }
+        return;
+    }
+    if (__builtin_expect(s_fastch && channel == MFC_Cmd && (v == 0x20u || v == 0x40u), 0)) {
+        mfc_channel_write(mfc_for(ctx), ctx, MFC_Cmd, v);
+        return;
+    }
 
     if (channel_is_mfc(channel)) {
         /* Atomic line ops (GETLLAR/PUTLLC/...) need real reservation semantics,

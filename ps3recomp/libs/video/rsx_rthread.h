@@ -99,8 +99,12 @@ static void rtt_drain(RtThread* t)
             if (left_ms > 0.0) { WaitForSingleObject(t->done, (DWORD)left_ms + 1u); continue; }
             pumped = 1; t->n_pumped++;
         }
+#ifdef PS3RECOMP_UWP
+        WaitForSingleObject(t->done, INFINITE);
+#else
         const DWORD r = MsgWaitForMultipleObjectsEx(1, &t->done, INFINITE, QS_SENDMESSAGE, MWMO_INPUTAVAILABLE);
         if (r == WAIT_OBJECT_0 + 1) { MSG m; PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE); }
+#endif
     }
     t->n_wait++; t->wait_s += rtt_now(t) - t0;
 }
