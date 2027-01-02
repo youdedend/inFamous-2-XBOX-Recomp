@@ -97,6 +97,14 @@ esac
 # moved is reported and left out, it never fails the lift.
 "$PY" tools/ppu_postlift.py generated/ppu
 
+# ---- post-lift PPU optimizations (tail calls + registers-as-locals) -------
+if [ "${PPU_OPT_TAIL:-1}" != "0" ]; then
+    "$PY" tools/ppu_opt_tail.py "generated/ppu/ppu_recomp_*.cpp"
+fi
+if [ "${PPU_OPT_REGLOCALS:-1}" != "0" ]; then
+    "$PY" tools/ppu_reg_locals.py --tree generated/ppu --out generated/ppu --no-header-blocks --stats
+fi
+
 # ---- SPU lift -------------------------------------------------------------
 if [ "$PPU_ONLY" = 1 ]; then
     echo "(--ppu-only: generated/spu left as it is)"

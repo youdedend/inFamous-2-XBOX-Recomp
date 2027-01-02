@@ -387,7 +387,7 @@ else()
         /EHsc /arch:AVX2 /clang:-O3 /clang:-mtune=znver2 /clang:-fno-math-errno /clang:-ffp-contract=off /GS- /Zc:tlsGuards-)
     set_source_files_properties(${_if2_ppu_sources} ${_if2_libsre_lifted} PROPERTIES
         COMPILE_DEFINITIONS "PPU_VM_INLINE=1;PPU_VM_INLINE_WRITES=0"
-        COMPILE_OPTIONS "/w;/bigobj;/clang:-O3;/arch:AVX2;/clang:-mtune=znver2;/clang:-fno-math-errno;/clang:-ffp-contract=off;/FI${_if2_ps3recomp}/runtime/ppu/ppu_vm_inline.h;/GS-;/Zc:tlsGuards-")
+        COMPILE_OPTIONS "/w;/bigobj;/clang:-O3;/arch:AVX2;/clang:-mtune=znver2;/clang:-fno-math-errno;/clang:-ffp-contract=off;/clang:-foptimize-sibling-calls;/FI${_if2_ps3recomp}/runtime/ppu/ppu_vm_inline.h;/GS-;/Zc:tlsGuards-")
     set(_if2_native_spu_accels
         "${_if2_root}/src/if2_bsp_native.c"
         "${_if2_root}/src/if2_cull_native.c"

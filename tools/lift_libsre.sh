@@ -101,6 +101,9 @@ PPU_LIFT_CONT_LIST= "$PY" "$SDK/tools/ppu_lifter.py" "$OUT/lift/libsre_image.bin
     --code-end "$CODE_END" \
     "${CONT[@]}" \
     -o "$OUT/libsre_ns"
+if [ "${PPU_OPT_TAIL:-1}" != "0" ]; then
+    "$PY" tools/ppu_opt_tail.py "$OUT/libsre_ns/ppu_recomp_*.cpp"
+fi
 if [ "$PPU_ONLY" = 1 ]; then
     echo
     echo "libsre PPU code relifted (TOC $TOC, code end $CODE_END). Rebuild:"

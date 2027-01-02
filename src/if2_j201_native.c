@@ -167,12 +167,18 @@ static int j201n_entry(spu_context* ctx)
     const uint32_t sp = ctx->gpr[1]._u32[0];
     F x, r;
     memcpy(&x, &ctx->gpr[3], 16);
-    const int why = (sp & 15u) || sp < 0x40u || sp > 0x40000u ? 1 : (_mm_getcsr() & CSR_SPU) != CSR_SPU ? 2 :
-                    memcmp(ls + 0xB0C0, k_off, sizeof k_off) ? 3 : !noise(ls, x, &r) ? 4 : 0;
+    int why = (sp & 15u) || sp < 0x40u || sp > 0x40000u ? 1 :
+              memcmp(ls + 0xB0C0, k_off, sizeof k_off) ? 3 : 0;
+    if (!why) {
+        const unsigned old_csr = _mm_getcsr();
+        _mm_setcsr((old_csr & ~0x6000u) | CSR_SPU);
+        if (!noise(ls, x, &r)) why = 4;
+        _mm_setcsr(old_csr);
+    }
     if (why) {
         const long long d = __atomic_add_fetch(&s_decl, 1, __ATOMIC_RELAXED);
         if (d <= 4 || !(d & 0xFFFF)) fprintf(stderr, "[j201n] declined (%s), %lld so far\n",
-                                             why == 1 ? "sp" : why == 2 ? "MXCSR" : why == 3 ? "offset quads" : "range / overflow", d);
+                                             why == 1 ? "sp" : why == 3 ? "offset quads" : "range / overflow", d);
         return 0;
     }
     /* the lift's one store: its back chain (r1) at sp - 0x30 */

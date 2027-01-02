@@ -555,7 +555,11 @@ static spu_fn_t s_orig[K_N];
 static inline void a218_dispatch(spu_context* ctx, int k)
 {
     long long it = 0;
-    if (s_kfn[k](ctx->gpr, ctx->ls, &it)) {
+    const unsigned old_csr = _mm_getcsr();
+    _mm_setcsr((old_csr & ~0x6000u) | 0xFFC0u);
+    const int handled = s_kfn[k](ctx->gpr, ctx->ls, &it);
+    _mm_setcsr(old_csr);
+    if (handled) {
         SPU_RET(ctx);
         return;
     }

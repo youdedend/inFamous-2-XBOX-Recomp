@@ -15240,7 +15240,9 @@ static int rt_async_ok(const RfPacket* p)
         if (!dr->is_clear && !dr->fp_pso_set) return rt_why(RTW_LEGACY);
     }
     if (s_rs.req != s_rs.on || rsx_rcz_on()) return rt_why(RTW_RSCALE);
+#ifndef PS3RECOMP_UWP
     if (g_tp_on) return rt_why(RTW_TEXPACK);
+#endif
     { static int diag = -1;
       if (diag < 0) {
           static const char* const env[] = { "RTT_SAVERT", "RSX_CAP", "GCM_GUEST_FB", "SCREENCOPY_DUMP", "D3D12_IQ",
@@ -21450,7 +21452,9 @@ int rsx_d3d12_backend_init(u32 width, u32 height, const char* title)
     s_d3d12_backend.draw_indexed      = d3d12_draw_indexed;
     s_d3d12_backend.bind_texture      = d3d12_bind_texture;
 
+#ifndef PS3RECOMP_UWP
     tp_rt_startup(s_d3d.device, s_d3d.cmd_queue);   /* texture dump / packs: nothing unless TEXDUMP / TEXPACK */
+#endif
     rsx_set_backend(&s_d3d12_backend);
     { extern int (*g_gcm_rt_readback)(u32 off, u32 pitch, int local);
       g_gcm_rt_readback = rsx_d3d12_readback_surface; }
