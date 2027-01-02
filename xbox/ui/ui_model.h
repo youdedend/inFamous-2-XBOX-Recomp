@@ -294,6 +294,7 @@ inline std::string ParseSavedGamePath(std::string text) {
 struct BrowserEntry {
     std::string name;
     std::string path;
+    bool        directory = true;
     bool        accessible = true;
 };
 enum class FolderVerdict { ValidElf, EncryptedSelf, NotFound };
